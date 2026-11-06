@@ -12,7 +12,7 @@
             </p>
 
             <!-- MFA verification code form with DaisyUI -->
-            <form method="post" action="{% url 'kura:mfa_verify' %}" class="mt-4 space-y-4">
+            <form method="post" action="{% url 'kura:mfa_verify' %}" class="mt-4 space-y-4">{# The csrf_token is the first line inside this form; Semgrep only looks a few lines ahead. nosemgrep: python.django.security.django-no-csrf-token.django-no-csrf-token #}
                 {% csrf_token %}
 
                 <div class="form-control">
@@ -34,6 +34,14 @@
                 </div>
             </form>
 
+            {% if has_passkeys %}
+            <div class="divider my-4 text-xs text-base-content/50">OR</div>
+            <div>
+                <a href="{% url 'fido2_auth' %}" class="btn btn-outline btn-secondary w-full">
+                    🔑 Verify with Passkey / Security Key
+                </a>
+            </div>
+            {% endif %}
 
             <div class="text-center mt-4">
                 <a href="{% url 'kura:login' %}" class="link link-hover text-xs text-base-content/60">
