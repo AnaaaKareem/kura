@@ -26,6 +26,7 @@ from django.http import HttpResponse, HttpResponseForbidden, HttpResponseNotAllo
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.utils import timezone
+from django.utils.crypto import salted_hmac
 from django_otp.plugins.otp_static.models import StaticDevice, StaticToken
 from django_otp.oath import TOTP
 from django_otp.plugins.otp_totp.models import TOTPDevice
@@ -72,10 +73,14 @@ from .forms import (
     ScannedPaperStaffUploadForm,
     SectionItemForm,
     StaffCreateForm,
+    DepartmentForm,
+    BuildingForm,
+    RoomForm,
     StudentCheckinForm,
     StudentCreateForm,
     StudentFilterForm,
     TAAssignForm,
+    UserRoleChangeForm,
 )
 from .models import (
     OutgoingEmail,
@@ -97,6 +102,8 @@ from .models import (
     CourseStaff,
     CourseStaffRole,
     Department,
+    Building,
+    Room,
     Enrollment,
     EnrollmentStatus,
     ExamAnswerKey,
@@ -126,14 +133,16 @@ from .permissions import (
     can_manage_quarantine,
     can_release_grades,
     has_role,
+    is_course_instructor,
     is_course_staff,
     is_admin_course_manager,
     is_department_head,
     is_enrolled,
     is_lead_instructor,
+    student_can_see_module,
 )
 from .templatetags.markdown import render_markdown
-from .vault import decrypt_mfa_secret, encrypt_mfa_secret
+from .vault import decrypt_answer_key, decrypt_mfa_secret, encrypt_answer_key, encrypt_mfa_secret
 
 security_logger = logging.getLogger("kura.security")
 
@@ -272,6 +281,21 @@ def log_security_event(request, event, details, level=logging.INFO):
     security_logger.log(level, line)
 
 
+def log_invalid_form(request, form):
+    """Record a rejected form without writing any submitted value.
+
+    Who calls it: views that validate a security-relevant admin or auth form.
+    Security: logs only the form class name and the names of the invalid fields,
+    so a typed password, email or free-text value never reaches the log (LOG-03).
+    """
+    log_security_event(
+        request,
+        "input.invalid",
+        {"form": form.__class__.__name__, "fields": sorted(form.errors.keys())},
+        logging.WARNING,
+    )
+
+
 def permission_denied_view(request, exception):
     """Show a generic denial page and record the denied request.
 
@@ -373,7 +397,7 @@ def verify_totp_code(device, user, code):
     - Keeps django-otp's protections: throttling (a delay after wrong codes)
       and replay protection (an accepted code cannot be used a second time).
     - If Vault cannot be reached the code is refused (fail closed). Recovery
-      codes still work, because they do not need Vault.
+      codes still work, because they do not need Vault (see hash_recovery_code).
     """
     # django-otp throttling: after wrong codes, the user must wait before trying again.
     verify_allowed, _ = device.verify_is_allowed()
@@ -411,6 +435,35 @@ def verify_totp_code(device, user, code):
     device.set_last_used_timestamp(commit=False)
     device.save()
     return True
+
+
+def hash_recovery_code(code):
+    """
+    Turns a recovery code into the value stored in StaticToken.token.
+    Used in three places: MFA setup (saving new codes), the login MFA step and
+    grade release (checking a typed code).
+    Security:
+    - The database never holds the codes themselves, only this keyed hash
+      (HMAC-SHA256 with Django's SECRET_KEY). A plain SHA-256 would not be
+      enough: codes are only 8 hex characters (about 4 billion options), so
+      someone with a copy of the database could try them all in seconds.
+      Without SECRET_KEY they cannot even start.
+    - It does not need Vault, so recovery codes still work when Vault is down
+      (that is what they are for).
+    - Changing SECRET_KEY makes every saved recovery code stop working; users
+      then create new codes on the MFA setup page.
+    """
+    # Ignore spaces and letter case, so "abcd 1234" matches the code shown as "ABCD1234".
+    normalized_code = code.replace(" ", "").upper()
+
+    # Django's salted_hmac computes HMAC-SHA256 with SECRET_KEY. The first
+    # argument (the "salt") keeps this hash different from Django's other uses
+    # of SECRET_KEY, such as session and password-reset signatures.
+    full_hash = salted_hmac("kura.recovery_code", normalized_code, algorithm="sha256").hexdigest()
+
+    # StaticToken.token holds at most 16 characters, so keep the first 16 hex
+    # characters (64 bits): far more than enough to tell 10 codes apart.
+    return full_hash[:16]
 
 
 def create_user_session(request, user):
@@ -567,6 +620,7 @@ def mfa_verify_view(request):
     Verifies the TOTP code, backup code, or WebAuthn/FIDO2 Passkey during two-factor login.
     Who can use it: Users who successfully passed password authentication.
     Security: Validates one-time code or WebAuthn assertion challenge against enrolled credentials.
+    Recovery codes are compared by keyed hash and deleted after one use.
 """
     # Retrieve user ID stored during step 1 authentication.
     user_id = request.session.get("pre_mfa_user_id")
@@ -597,8 +651,12 @@ def mfa_verify_view(request):
         # Check static recovery backup codes if TOTP did not match.
         if not verified:
             verification_method = "recovery_code"
-            for static_device in StaticDevice.objects.filter(user=user):
-                if static_device.verify_token(code):
+            # Codes are saved only as keyed hashes, so hash the typed code and look
+            # for that. django-otp's verify_token still deletes the used code (single
+            # use) and slows down repeated wrong guesses (throttling).
+            code_hash = hash_recovery_code(code)
+            for static_device in StaticDevice.objects.filter(user=user, confirmed=True):
+                if static_device.verify_token(code_hash):
                     verified = True
                     break
 
@@ -1111,7 +1169,7 @@ def password_change_view(request):
     Who can use it: All authenticated users (mandatory on first login).
     Security: Validates current password, checks minimum 12 chars and breaches.
 """
-    form = PasswordChangeForm(request.user, request.POST or None)
+    form = PasswordChangeForm(request.user, request.POST or None, request=request)
 
     if request.method == "POST" and form.is_valid():
         new_password = form.cleaned_data["new_password"]
@@ -1126,6 +1184,15 @@ def password_change_view(request):
         update_session_auth_hash(request, request.user)
         log_security_event(request, "auth.password.changed", {})
 
+        # Notify the user by email that their password was changed.
+        queue_email(
+            f"password-changed:{request.user.id}:{secrets.token_hex(8)}",
+            request.user.email,
+            "Your Kura password was changed",
+            "Hello,\n\nYour Kura password was changed. If this was not you, contact an administrator.\n\n"
+            "This is an automatic message from Kura. Please do not reply.",
+        )
+
         # Mark the success message so the next page can show a clear confirmation card.
         messages.success(request, "Password updated successfully.", extra_tags="password_changed")
 
@@ -1135,20 +1202,76 @@ def password_change_view(request):
 
         return redirect("kura:home")
 
+    # A rejected password submission is logged without any typed value (LOG-03).
+    if request.method == "POST" and not form.is_valid():
+        log_invalid_form(request, form)
+
+    # Record a wrong current password without logging the submitted value (AUTH-07).
+    if request.method == "POST" and "old_password" in form.errors:
+        log_security_event(request, "auth.password_change.old_password_failed", {}, logging.WARNING)
+
     return render(request, "kura/accounts/password_change.html", {"form": form})
+
+
+def verify_second_factor(user, code):
+    """
+    Checks a typed authenticator-app code or recovery code for one user.
+    Used by the password reset page. Returns "totp", "recovery_code", or None.
+    Security: same checks as the login MFA step. django-otp throttles repeated
+    wrong guesses, and a used recovery code is deleted (single use).
+    """
+    for device in TOTPDevice.objects.filter(user=user, confirmed=True):
+        if verify_totp_code(device, user, code):
+            return "totp"
+    code_hash = hash_recovery_code(code)
+    for static_device in StaticDevice.objects.filter(user=user, confirmed=True):
+        if static_device.verify_token(code_hash):
+            return "recovery_code"
+    return None
+
+
+def create_reset_token(user):
+    """
+    Makes a single-use password reset token valid for 30 minutes.
+    Used by both reset methods (email link and authenticator code).
+    Returns (raw_token, token_record). Only the SHA-256 hash is saved.
+    """
+    raw_token = secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+    record = PasswordResetToken.objects.create(
+        user=user,
+        token_hash=token_hash,
+        expires_at=timezone.now() + timezone.timedelta(minutes=30),
+    )
+    return raw_token, record
 
 
 def password_reset_request_view(request):
     """
-    Initiates a password reset by emailing a time-limited token link.
+    Starts a password reset, either by authenticator/recovery code (default) or by an emailed link.
     Who can use it: Public unauthenticated users.
-    Security: Returns the same confirmation message regardless of whether the email exists.
+    Security: Unknown emails, wrong codes and accounts without MFA all get the same
+    generic answer, so the page cannot be used to find out which accounts exist.
+    Both methods end in a single-use, 30-minute token.
 """
     form = PasswordResetRequestForm(request.POST or None)
 
     if request.method == "POST" and form.is_valid():
         email = form.cleaned_data["email"].strip().lower()
         user = User.objects.filter(email=email, is_active=True).first()
+
+        # Two-factor method: a correct code goes straight to the new-password page.
+        if form.cleaned_data["method"] == "authenticator":
+            method_used = None
+            if user:
+                method_used = verify_second_factor(user, form.cleaned_data["code"].strip())
+            if not method_used:
+                log_security_event(request, "auth.password.reset_2fa_failed", {}, logging.WARNING)
+                messages.error(request, "Invalid email address or security code.")
+                return render(request, "kura/accounts/password_reset_request.html", {"form": form})
+            raw_token, _ = create_reset_token(user)
+            log_security_event(request, "auth.password.reset_2fa_ok", {"method": method_used})
+            return redirect("kura:password_reset_confirm", token=raw_token)
 
         # At most 2 reset emails per account every 5 minutes, so nobody can flood
         # someone's inbox. Extra requests are ignored without telling the visitor.
@@ -1161,15 +1284,7 @@ def password_reset_request_view(request):
         # If the user exists, create a single-use token valid for 30 minutes.
         queued = False
         if user and recent_requests < 2:
-            raw_token = secrets.token_urlsafe(32)
-            token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
-            expires_at = timezone.now() + timezone.timedelta(minutes=30)
-
-            reset_token = PasswordResetToken.objects.create(
-                user=user,
-                token_hash=token_hash,
-                expires_at=expires_at,
-            )
+            raw_token, reset_token = create_reset_token(user)
 
             # Put the email in the outbox instead of sending it here, so the page
             # answers just as fast whether or not the account exists. The link
@@ -1249,6 +1364,15 @@ def password_reset_confirm_view(request, token):
             {"user_id": user.id, "sessions_revoked": sessions_revoked},
         )
 
+        # Notify the user by email that their password was reset.
+        queue_email(
+            f"password-reset-complete:{user.id}:{secrets.token_hex(8)}",
+            user.email,
+            "Your Kura password was changed",
+            "Hello,\n\nYour Kura password was changed. If this was not you, contact an administrator.\n\n"
+            "This is an automatic message from Kura. Please do not reply.",
+        )
+
         messages.success(request, "Your password has been reset. Please log in with your new password.")
         return redirect("kura:login")
 
@@ -1260,10 +1384,45 @@ def mfa_setup_view(request):
     """
     Configures TOTP authenticator app and generates backup recovery codes.
     Who can use it: Authenticated users.
-    Security: Uses local qrcode library (no external calls) and shows recovery codes once.
-    The authenticator seed is encrypted by Vault before it is saved (User.mfa_secret);
-    TOTPDevice.key is only a random placeholder. If Vault is unavailable, setup stops.
-"""
+    Security:
+    - If MFA is already enabled, requires fresh step-up authentication within 300 seconds
+      before decrypting or revealing the secret seed or allowing recovery code regeneration.
+    - Uses local qrcode library (no external calls) and shows recovery codes once.
+    - Only keyed hashes of the recovery codes are saved (hash_recovery_code).
+    - The authenticator seed is encrypted by Vault before it is saved (User.mfa_secret);
+      TOTPDevice.key is only a random placeholder. If Vault is unavailable, setup stops.
+    """
+    # Check for recent step-up reauthentication (within 300 seconds) if MFA is already active.
+    reauth_at = request.session.get("mfa_reauth_at")
+    is_fresh = False
+    if reauth_at:
+        try:
+            is_fresh = (timezone.now().timestamp() - float(reauth_at)) < 300
+        except (ValueError, TypeError):
+            is_fresh = False
+
+    if request.user.mfa_enabled and not is_fresh:
+        step_up_form = MFAVerifyForm(request.POST or None)
+        if request.method == "POST" and step_up_form.is_valid():
+            code = step_up_form.cleaned_data["code"].strip()
+            method = verify_second_factor(request.user, code)
+            if method:
+                request.session["mfa_reauth_at"] = timezone.now().timestamp()
+                log_security_event(request, "auth.mfa.reauth_ok", {"method": method})
+                return redirect("kura:mfa_setup")
+            else:
+                log_security_event(request, "auth.mfa.reauth_failed", {}, level=logging.WARNING)
+                messages.error(request, "Invalid security code. Please try again.")
+
+        return render(
+            request,
+            "kura/accounts/mfa_setup.html",
+            {
+                "form": step_up_form,
+                "needs_reauth": True,
+            },
+        )
+
     form = MFAVerifyForm(request.POST or None)
 
     # Fetch or create the TOTP device. It keeps django-otp's confirmed flag,
@@ -1328,11 +1487,12 @@ def mfa_setup_view(request):
             # Remove any previous recovery tokens.
             StaticToken.objects.filter(device=static_device).delete()
 
-            # Generate 10 new random 8-character recovery codes.
+            # Generate 10 new random 8-character recovery codes. The user sees the
+            # codes once; the database only gets their keyed hashes.
             recovery_codes = []
             for _ in range(10):
                 token_val = secrets.token_hex(4).upper()
-                StaticToken.objects.create(device=static_device, token=token_val)
+                StaticToken.objects.create(device=static_device, token=hash_recovery_code(token_val))
                 recovery_codes.append(token_val)
 
             # Record regeneration without ever recording the recovery codes themselves.
@@ -1625,7 +1785,8 @@ def staff_create_view(request):
         last_name = form.cleaned_data["last_name"].strip()
         department = form.cleaned_data["department"]
         staff_title = form.cleaned_data["staff_title"].strip()
-        office_location = form.cleaned_data["office_location"].strip()
+        room = form.cleaned_data["room"]
+        office_location = str(room) if room else ""
 
         # Generate a secure 16-character temporary password.
         temporary_password = secrets.token_urlsafe(12)
@@ -1656,7 +1817,43 @@ def staff_create_view(request):
         messages.success(request, f"Staff account created for {email}. Temporary password: {temporary_password}")
         return redirect("kura:staff_list")
 
-    return render(request, "kura/accounts/staff_create.html", {"form": form})
+    # Log the rejected fields without the typed email, name or title (LOG-03).
+    if request.method == "POST":
+        log_invalid_form(request, form)
+
+    rooms = list(Room.objects.order_by("building__name", "name").values("id", "building_id", "name"))
+    return render(request, "kura/accounts/staff_create.html", {"form": form, "office_rooms": rooms})
+
+
+@login_required
+def staff_settings_view(request):
+    """Manage departments and office locations. Admin only; POST and form validation protect changes."""
+    if not has_role(request.user, "Admin"):
+        raise PermissionDenied
+
+    # Bind only the submitted form so unrelated forms remain usable.
+    kind = request.POST.get("kind") if request.method == "POST" else None
+    department_form = DepartmentForm(request.POST if kind == "department" else None)
+    building_form = BuildingForm(request.POST if kind == "building" else None)
+    room_form = RoomForm(request.POST if kind == "room" else None)
+    forms = {"department": department_form, "building": building_form, "room": room_form}
+    if request.method == "POST" and kind in forms:
+        submitted_form = forms[kind]
+        if submitted_form.is_valid():
+            obj = submitted_form.save()
+            # kind is one of the fixed keys in the forms dict, never a raw POST value,
+            # so the event name cannot be chosen by the client. Log the ID only (LOG-02).
+            log_security_event(request, f"admin.{kind}.saved", {"id": str(obj.pk)})
+            messages.success(request, "Saved successfully.")
+            return redirect("kura:staff_settings")
+        # Log which fields failed, never the submitted names or codes (LOG-03).
+        log_invalid_form(request, submitted_form)
+    return render(request, "kura/accounts/staff_settings.html", {
+        "department_form": department_form, "building_form": building_form, "room_form": room_form,
+        "departments": Department.objects.order_by("name"),
+        "buildings": Building.objects.order_by("name"),
+        "rooms": Room.objects.select_related("building").order_by("building__name", "name"),
+    })
 
 
 @login_required
@@ -1750,7 +1947,8 @@ def user_roles_view(request, user_id):
     """
     Manages assigned system roles for a user.
     Who can use it: System administrators.
-    Security: Admin only; enforces strict separation of duty between Admin and grading roles.
+    Security: Admin only; validates the action and role through a Django form, and
+    enforces strict separation of duty between Admin and grading roles.
 """
     # Check administrator permission.
     if not has_role(request.user, "Admin"):
@@ -1759,9 +1957,16 @@ def user_roles_view(request, user_id):
     target_user = get_object_or_404(User, id=user_id)
 
     if request.method == "POST":
-        action = request.POST.get("action")
-        role_id = request.POST.get("role_id")
-        target_role = get_object_or_404(Role, id=role_id)
+        # Validate the action and role ID before touching any role records.
+        form = UserRoleChangeForm(request.POST)
+        if not form.is_valid():
+            # Log the rejected fields, never the submitted action or role ID (LOG-03).
+            log_invalid_form(request, form)
+            messages.error(request, "Choose a valid role and action.")
+            return redirect("kura:user_roles", user_id=target_user.id)
+
+        action = form.cleaned_data["action"]
+        target_role = form.cleaned_data["role_id"]
 
         # Get existing assigned role names for target user.
         existing_roles = list(UserRole.objects.filter(user=target_user).values_list("role__name", flat=True))
@@ -3010,8 +3215,8 @@ def file_download_view(request, course_id, file_id):
     is_staff = is_course_staff(request.user, course)
     enrolled = is_enrolled(request.user, course)
 
-    # Access check: staff/head or actively enrolled student.
-    if not (is_head or is_staff or (enrolled and course.is_published and module.is_visible)):
+    # Access check: staff/head or actively enrolled student meeting module visibility rules.
+    if not (is_head or is_staff or (enrolled and student_can_see_module(request.user, course, module))):
         raise PermissionDenied
 
     # Students can download an item's file only after the item is visible and its release time passes.
@@ -3021,16 +3226,6 @@ def file_download_view(request, course_id, file_id):
         if not section_item.is_visible:
             raise PermissionDenied
         if section_item.released_at and section_item.released_at > timezone.now():
-            raise PermissionDenied
-
-    # For students, enforce academic target level requirements.
-    if not (is_head or is_staff):
-        student_profile = StudentProfile.objects.filter(user=request.user).first()
-        student_level = None
-        if student_profile:
-            student_level = student_profile.current_level
-        target_levels = list(module.target_levels.values_list("target_level", flat=True))
-        if target_levels and (not student_level or student_level not in target_levels):
             raise PermissionDenied
 
     # Record the permitted course-file download without logging its filename or contents.
@@ -3486,10 +3681,21 @@ def evaluate_attempt(attempt):
         attempt.save(update_fields=["status", "summary_score_json", "submitted_at", "submission_hash"])
         return
 
+    # Load the answer key; Vault decrypts it in memory only. If Vault cannot be
+    # reached, the submission is still kept (its time and hash are already set)
+    # and goes to the instructor for manual grading, instead of failing or
+    # being marked as zero.
     answer_key_obj = ExamAnswerKey.objects.filter(assessment=attempt.assessment).first()
     answer_key_dict = {}
     if answer_key_obj:
-        answer_key_dict = answer_key_obj.answer_key_json
+        try:
+            answer_key_dict = decrypt_answer_key(answer_key_obj.answer_key_json)
+        except ValidationError:
+            log_security_event(None, "assessment.answer_key_unavailable", {"attempt_id": attempt.id}, logging.ERROR)
+            attempt.status = AttemptStatus.REQUIRES_MANUAL_GRADING
+            attempt.summary_score_json = None
+            attempt.save(update_fields=["status", "summary_score_json", "submitted_at", "submission_hash"])
+            return
 
     auto_graded_points = Decimal("0.00")
     total_max_points = Decimal("0.00")
@@ -3647,10 +3853,17 @@ def assessment_create_view(request, section_id=None, assessment_id=None):
             "allow_backtracking": assessment.settings_json.get("allow_backtracking", False),
             "autosave_interval_seconds": assessment.settings_json.get("autosave_interval_seconds", 15),
         }
+        # Decrypt the saved answer key (in memory only) so the form can show it.
+        # If Vault cannot be reached the edit page is not shown, because saving
+        # it without the old key would wipe the correct answers.
         answer_key = ExamAnswerKey.objects.filter(assessment=assessment).first()
         existing_keys = {}
         if answer_key:
-            existing_keys = answer_key.answer_key_json
+            try:
+                existing_keys = decrypt_answer_key(answer_key.answer_key_json)
+            except ValidationError:
+                messages.error(request, "This assessment cannot be edited right now. Please try again later.")
+                return redirect("kura:assessment_detail", assessment_id=assessment.id)
         initial_questions = []
         if len(assessment.questions_json) > 20:
             builder_unavailable = True
@@ -3820,6 +4033,26 @@ def assessment_create_view(request, section_id=None, assessment_id=None):
             old_dates = None
             if assessment:
                 old_dates = (assessment.opens_at, assessment.due_date)
+            # Encrypt the answer key with Vault before saving anything. If Vault is
+            # down, nothing is saved and the form is shown again with what was typed.
+            stored_answer_keys = {}
+            if not question_editing_disabled:
+                try:
+                    stored_answer_keys = encrypt_answer_key(answer_keys)
+                except ValidationError:
+                    form.add_error(None, "The answer key could not be saved securely right now. Please try again later.")
+                    return render(
+                        request,
+                        "kura/assessments/assessment_create.html",
+                        {
+                            "form": form,
+                            "section": section,
+                            "question_forms": question_forms,
+                            "assessment": assessment,
+                            "questions_locked": questions_locked,
+                            "builder_unavailable": builder_unavailable,
+                        },
+                    )
             with transaction.atomic():
                 if assessment:
                     # A student start takes this same lock, so an attempt cannot slip past this check.
@@ -3848,8 +4081,8 @@ def assessment_create_view(request, section_id=None, assessment_id=None):
                 if not question_editing_disabled:
                     ExamAnswerKey.objects.update_or_create(
                         assessment=assessment,
-                        defaults={"answer_key_json": answer_keys},
-                        create_defaults={"answer_key_json": answer_keys, "created_by": request.user},
+                        defaults={"answer_key_json": stored_answer_keys},
+                        create_defaults={"answer_key_json": stored_answer_keys, "created_by": request.user},
                     )
             # Email the enrolled students: a new assessment, or its dates moved.
             # The dates are part of the event name, so each change is emailed once.
@@ -3999,6 +4232,7 @@ def assessment_detail_view(request, assessment_id):
         id=assessment_id,
     )
     course = assessment.section.module.course
+    module = assessment.section.module
 
     is_head = is_department_head(request.user, course.department)
     is_staff = is_course_staff(request.user, course)
@@ -4006,8 +4240,12 @@ def assessment_detail_view(request, assessment_id):
 
     if not (is_head or is_staff or enrolled):
         raise PermissionDenied
-    if not (is_head or is_staff) and not assessment.section.is_visible:
-        raise PermissionDenied
+    if not (is_head or is_staff):
+        # Students see only published courses, visible modules and their own academic level.
+        if not student_can_see_module(request.user, course, module):
+            raise PermissionDenied
+        if not assessment.section.is_visible:
+            raise PermissionDenied
 
     now = timezone.now()
     is_open = assessment.opens_at <= now <= assessment.due_date
@@ -4253,6 +4491,7 @@ def assessment_file_download_view(request, assessment_id, file_id):
         id=assessment_id,
     )
     course = assessment.section.module.course
+    module = assessment.section.module
     stored_file = get_object_or_404(StoredFile, id=file_id)
 
     # Verify file is attached to this assessment.
@@ -4263,6 +4502,9 @@ def assessment_file_download_view(request, assessment_id, file_id):
 
     if not (is_head or is_staff):
         if not is_enrolled(request.user, course):
+            raise PermissionDenied
+        # Students see only published courses, visible modules and their own academic level.
+        if not student_can_see_module(request.user, course, module):
             raise PermissionDenied
         if not assessment.section.is_visible:
             raise PermissionDenied
@@ -4312,7 +4554,11 @@ def assessment_attempt_start_view(request, assessment_id):
     with transaction.atomic():
         assessment = get_object_or_404(Assessment.objects.select_for_update(), id=assessment_id)
         course = assessment.section.module.course
+        module = assessment.section.module
         if not is_enrolled(request.user, course):
+            raise PermissionDenied
+        # Students see only published courses, visible modules and their own academic level.
+        if not student_can_see_module(request.user, course, module):
             raise PermissionDenied
         if not assessment.section.is_visible:
             raise PermissionDenied
@@ -4771,7 +5017,8 @@ def course_grades_view(request, course_id):
         "can_release": can_release,
         "can_enter_grade": is_course_staff(request.user, course)
         and (has_role(request.user, "Instructor") or has_role(request.user, "Teaching assistant")),
-        "can_finalize_grade": is_course_staff(request.user, course) and has_role(request.user, "Instructor"),
+        # Finalizing needs a lead or co-instructor assignment; a TA assignment is not enough.
+        "can_finalize_grade": is_course_instructor(request.user, course),
         "grade_schemes": grade_schemes,
         "course_results": course_results,
     }
@@ -4908,9 +5155,9 @@ def grade_finalize_view(request, grade_id):
     if grade.student_id == request.user.id:
         raise PermissionDenied
 
-    # Only an instructor assigned to this course may finalize an initial grade.
-    is_instructor = is_course_staff(request.user, course)
-    if not is_instructor:
+    # Only a lead or co-instructor assigned to this course may finalize a grade.
+    # The spec bars teaching assistants from finalizing, even if they also hold the Instructor role.
+    if not is_course_instructor(request.user, course):
         raise PermissionDenied
 
     # Lock the row and check its current status before changing it and its history.
@@ -4954,7 +5201,8 @@ def grade_release_view(request, grade_id):
     """
     Releases a finalized grade to the student with step-up MFA verification.
     Who can use it: Instructors assigned to the course with can_release_grades=True.
-    Security: Checks permission; enforces step-up OTP token; grade must be finalized.
+    Security: Checks permission; enforces step-up OTP token (or a recovery code, compared
+    by keyed hash and used once); grade must be finalized.
 """
     # Admins and Registrars cannot access instructional content or grades.
     if not can_access_learning_records(request.user):
@@ -4984,8 +5232,9 @@ def grade_release_view(request, grade_id):
         if totp_device and verify_totp_code(totp_device, request.user, token):
             is_verified = True
         else:
+            # Recovery codes are saved as keyed hashes, so compare the hash of the typed code.
             static_device = StaticDevice.objects.filter(user=request.user, confirmed=True).first()
-            if static_device and static_device.verify_token(token):
+            if static_device and static_device.verify_token(hash_recovery_code(token)):
                 is_verified = True
 
         if not is_verified:
