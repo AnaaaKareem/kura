@@ -15,6 +15,7 @@ from pathlib import Path
 
 from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
+from fido2.webauthn import ResidentKeyRequirement, UserVerificationRequirement
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -221,6 +222,16 @@ AUTH_PASSWORD_VALIDATORS = [
     },
 ]
 
+# The breached-password check (kura/validators.py) asks HaveIBeenPwned over HTTPS.
+# In Docker the web container has no internet route, so it goes through the
+# breach-proxy container, which allows only api.pwnedpasswords.com.
+# Empty (local development) means "connect directly".
+BREACH_CHECK_PROXY_URL = os.environ.get("BREACH_CHECK_PROXY_URL", "")
+# Public certificate authorities used to check HaveIBeenPwned's certificate.
+# Needed in Docker because SSL_CERT_FILE there points at Kura's internal CA only.
+# Empty means "use Python's normal certificate store".
+BREACH_CHECK_CA_FILE = os.environ.get("BREACH_CHECK_CA_FILE", "")
+
 
 # Internationalization
 # https://docs.djangoproject.com/en/6.1/topics/i18n/
@@ -426,6 +437,9 @@ if "VAULT_ENABLED" in os.environ:
 else:
     VAULT_ENABLED = not DEBUG
 VAULT_TRANSIT_KEY = os.environ.get("VAULT_TRANSIT_KEY", "kura-mfa")
+# A separate Transit key encrypts exam answer keys (ExamAnswerKey.answer_key_json),
+# so the MFA key and the answer-key key can be managed and audited separately.
+VAULT_ANSWER_KEYS_KEY = os.environ.get("VAULT_ANSWER_KEYS_KEY", "kura-answer-keys")
 VAULT_TRANSIT_MOUNT = os.environ.get("VAULT_TRANSIT_MOUNT", "transit")
 VAULT_DB_MOUNT = os.environ.get("VAULT_DB_MOUNT", "database")
 VAULT_DB_ROLE = os.environ.get("VAULT_DB_ROLE", "kura-app")
@@ -438,6 +452,10 @@ FIDO_SERVER_ID = os.environ.get("FIDO_SERVER_ID", "localhost")
 FIDO_SERVER_NAME = "Kura LMS"
 MFA_METHODS = ["FIDO2"]
 MFA_ALWAYS_RESTART = False
+# Ask for real passkeys (Windows Hello, Apple Passwords, phone, password managers)
+# first. A physical key still works; the browser lists it as one choice.
+MFA_FIDO2_RESIDENT_KEY = ResidentKeyRequirement.PREFERRED
+MFA_FIDO2_USER_VERIFICATION = UserVerificationRequirement.PREFERRED
 MFA_REDIRECT_AFTER_REGISTRATION = "kura:passkey_manage"
 MFA_SUCCESS_REGISTRATION_MSG = "Passkey successfully enrolled."
 MFA_LOGIN_CALLBACK = "kura.views.mfa_login_callback"

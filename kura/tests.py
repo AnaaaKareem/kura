@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 import unittest
+import urllib.request
 import zipfile
 from importlib import import_module
 from pathlib import Path
@@ -32,15 +33,25 @@ from django_otp.plugins.otp_totp.models import TOTPDevice
 from django_otp.util import random_hex
 from unittest.mock import MagicMock, call, patch
 
-from .files import check_signature_age, scan_file_for_malware, validate_and_save_upload
+from .files import check_signature_age, create_download_response, scan_file_for_malware, validate_and_save_upload
 from .forms import PasswordChangeForm
+from .validators import BreachedPasswordValidator
 from .vault import (
+    decrypt_answer_key,
     decrypt_mfa_secret,
+    encrypt_answer_key,
     encrypt_mfa_secret,
     get_dynamic_database_credentials,
     get_vault_client,
 )
-from .views import log_security_event, queue_assessment_notification, queue_email, verify_totp_code
+from .views import (
+    evaluate_attempt,
+    hash_recovery_code,
+    log_security_event,
+    queue_assessment_notification,
+    queue_email,
+    verify_totp_code,
+)
 from .vault import database_login_cache
 from .vault_postgres.base import DatabaseWrapper as VaultDatabaseWrapper
 from .models import (
@@ -64,6 +75,8 @@ from .models import (
     CourseStaff,
     DayOfWeek,
     Department,
+    Building,
+    Room,
     Enrollment,
     EnrollmentStatus,
     ExamAnswerKey,
@@ -698,11 +711,46 @@ class PasswordResetTests(TestCase):
         self.client = Client()
         self.user = make_user("Student", password="OriginalPassword123!")
 
+    def test_authenticator_method_with_recovery_code_goes_to_new_password_page(self):
+        # Default method: a correct recovery code skips email and opens the reset page.
+        device = StaticDevice.objects.create(user=self.user, name="recovery", confirmed=True)
+        StaticToken.objects.create(device=device, token=hash_recovery_code("abcd1234"))
+        response = self.client.post(
+            reverse("kura:password_reset_request"),
+            {"email": self.user.email, "method": "authenticator", "code": "abcd1234"},
+        )
+        token_record = PasswordResetToken.objects.get(user=self.user)
+        self.assertEqual(response.status_code, 302)
+        self.assertTrue(response["Location"].startswith("/password/reset/"))
+        self.assertIsNone(token_record.used_at)
+
+    def test_authenticator_method_wrong_code_and_unknown_email_look_the_same(self):
+        # Wrong code and unknown email give the same generic error and no token.
+        wrong_code = self.client.post(
+            reverse("kura:password_reset_request"),
+            {"email": self.user.email, "method": "authenticator", "code": "000000"},
+        )
+        unknown = self.client.post(
+            reverse("kura:password_reset_request"),
+            {"email": "nobody@example.com", "method": "authenticator", "code": "000000"},
+        )
+        self.assertContains(wrong_code, "Invalid email address or security code.")
+        self.assertContains(unknown, "Invalid email address or security code.")
+        self.assertFalse(PasswordResetToken.objects.exists())
+
+    def test_authenticator_method_requires_a_code(self):
+        # Choosing the authenticator method with an empty code is rejected by the form.
+        response = self.client.post(
+            reverse("kura:password_reset_request"),
+            {"email": self.user.email, "method": "authenticator", "code": ""},
+        )
+        self.assertContains(response, "Enter your authenticator or recovery code.")
+
     def test_unknown_email_returns_same_generic_message(self):
         # Submitting an unknown email address returns the exact same message.
         response = self.client.post(
             reverse("kura:password_reset_request"),
-            {"email": "nonexistent_person@example.com"},
+            {"email": "nonexistent_person@example.com", "method": "email"},
         )
         self.assertRedirects(response, reverse("kura:login"))
 
@@ -803,7 +851,7 @@ class MFATests(TestCase):
         self.user.mfa_enabled = True
         self.user.save()
         static_device = StaticDevice.objects.create(user=self.user, name="recovery", confirmed=True)
-        StaticToken.objects.create(device=static_device, token="ABCD1234")
+        StaticToken.objects.create(device=static_device, token=hash_recovery_code("ABCD1234"))
 
         # Step 1: Submit password.
         response = self.client.post(
@@ -1060,8 +1108,7 @@ class AdminStaffAccountsTests(TestCase):
                 "first_name": "John",
                 "last_name": "Smith",
                 "department": self.department.id,
-                "staff_title": "Associate Professor",
-                "office_location": "B204",
+                "staff_title": "Instructor",
             },
         )
         self.assertRedirects(response, reverse("kura:staff_list"))
@@ -1083,7 +1130,35 @@ class AdminStaffAccountsTests(TestCase):
         self.assertContains(response, 'name="last_name"')
         self.assertContains(response, 'autocomplete="family-name"')
         self.assertContains(response, 'name="staff_title"')
-        self.assertContains(response, 'autocomplete="organization-title"')
+        self.assertContains(response, 'name="building"')
+        self.assertContains(response, 'name="room"')
+
+    def test_admin_can_add_departments_and_offices(self):
+        self.client.force_login(self.admin)
+        url = reverse("kura:staff_settings")
+        self.assertEqual(self.client.post(url, {"kind": "department", "code": "MATH", "name": "Mathematics"}).status_code, 302)
+        self.assertEqual(self.client.post(url, {"kind": "building", "name": "Building B"}).status_code, 302)
+        building = Building.objects.get(name="Building B")
+        self.assertEqual(self.client.post(url, {"kind": "room", "building": building.pk, "name": "Room 204"}).status_code, 302)
+        self.assertTrue(Room.objects.filter(building=building, name="Room 204").exists())
+
+    def test_student_cannot_manage_offices(self):
+        self.client.force_login(self.student)
+        response = self.client.post(reverse("kura:staff_settings"), {"kind": "building", "name": "Forbidden"})
+        self.assertEqual(response.status_code, 403)
+        self.assertFalse(Building.objects.filter(name="Forbidden").exists())
+
+    def test_room_must_belong_to_selected_building(self):
+        self.client.force_login(self.admin)
+        building = Building.objects.create(name="A")
+        other = Building.objects.create(name="B")
+        room = Room.objects.create(building=other, name="204")
+        response = self.client.post(reverse("kura:staff_create"), {
+            "email": "test-office@example.com", "department": self.department.pk,
+            "staff_title": "Instructor", "building": building.pk, "room": room.pk,
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(User.objects.filter(email="test-office@example.com").exists())
 
 
     def test_staff_list_shows_department_run_by_department_head(self):
@@ -3415,9 +3490,18 @@ class AssessmentEditLockTests(TransactionTestCase):
         instructor = make_user("Instructor", mfa_enabled=True)
         student = make_user("Student", mfa_enabled=True)
         department = Department.objects.create(name="Start locks", code="START")
-        course = Course.objects.create(department=department, code="START1", title="Locks", semester="1", academic_year=2026)
+        course = Course.objects.create(
+            department=department,
+            code="START1",
+            title="Locks",
+            semester="1",
+            academic_year=2026,
+            is_published=True,
+            published_by=instructor,
+            published_at=timezone.now(),
+        )
         Enrollment.objects.create(course=course, student=student, status=EnrollmentStatus.ACTIVE)
-        module = Module.objects.create(course=course, title="Module")
+        module = Module.objects.create(course=course, title="Module", is_visible=True)
         section = ModuleSection.objects.create(module=module, title="Exam", section_type="exam")
         now = timezone.now()
         assessment = Assessment.objects.create(section=section, title="Original", component_type=GradeComponentType.EXAM,
@@ -4536,7 +4620,7 @@ class InstructorAndTAGradingTests(TestCase):
 
         # 2. Release grade with MFA step-up verification
         static_device = StaticDevice.objects.create(user=self.instructor, name="backup", confirmed=True)
-        StaticToken.objects.create(device=static_device, token="888999")
+        StaticToken.objects.create(device=static_device, token=hash_recovery_code("888999"))
 
         rel_resp = self.client.post(
             reverse("kura:grade_release", kwargs={"grade_id": grade.id}),
@@ -5672,7 +5756,8 @@ class LokiSIEMAlertRulesTests(TestCase):
         self.assertFalse(self.rules_directory_tenant.exists(), "Duplicate kura tenant rules must not exist")
 
     def test_all_siem_alert_rules_present(self):
-        # All 13 security alerts from the handoff's WP4 table must be defined.
+        # All 13 security alerts from the handoff's WP4 table, plus
+        # BreachCheckUnavailable (fix 3), must be defined.
         expected_alerts = [
             "BruteForceLogin",
             "SingleIpBruteForce",
@@ -5687,6 +5772,7 @@ class LokiSIEMAlertRulesTests(TestCase):
             "DbAuthFailures",
             "RelayBounces",
             "ClamAvUnavailable",
+            "BreachCheckUnavailable",
         ]
         content = self.rules_file_fake.read_text(encoding="utf-8")
         for alert_name in expected_alerts:
@@ -6412,6 +6498,417 @@ class SecretKeySettingTests(TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
 
+class BreachedPasswordCheckTests(TestCase):
+    """
+    The breached-password check asks HaveIBeenPwned (k-anonymity: only the
+    first 5 characters of the SHA-1 hash leave the server). In Docker it goes
+    through the breach-proxy container, the web container's only way out.
+    Network access is replaced with a stand-in here.
+    """
+
+    # SHA-1 of "password123" is CBFDAC6008F9CAB4083784CBD1874F76618D2A97.
+    BREACHED_PASSWORD = "password123"
+    BREACHED_SUFFIX = "C6008F9CAB4083784CBD1874F76618D2A97"
+
+    def fake_opener(self, response_text):
+        # An opener whose open() returns response_text, like HaveIBeenPwned would.
+        opener = MagicMock()
+        opener.open.return_value.__enter__.return_value.read.return_value = response_text.encode("utf-8")
+        return opener
+
+    def test_breached_password_is_rejected(self):
+        opener = self.fake_opener(f"0000000000000000000000000000000000A:1\r\n{self.BREACHED_SUFFIX}:2500\r\n")
+        with patch("kura.validators.urllib.request.build_opener", return_value=opener):
+            with self.assertRaises(ValidationError):
+                BreachedPasswordValidator().validate(self.BREACHED_PASSWORD)
+        # Only the 5-character prefix was sent.
+        sent_request = opener.open.call_args[0][0]
+        self.assertTrue(sent_request.full_url.endswith("/range/CBFDA"))
+
+    def test_password_not_in_list_is_accepted(self):
+        opener = self.fake_opener("0000000000000000000000000000000000A:1\r\n")
+        with patch("kura.validators.urllib.request.build_opener", return_value=opener):
+            BreachedPasswordValidator().validate(self.BREACHED_PASSWORD)
+
+    def test_network_failure_is_logged_without_the_password(self):
+        opener = MagicMock()
+        opener.open.side_effect = OSError("no route to host")
+        with patch("kura.validators.urllib.request.build_opener", return_value=opener):
+            with self.assertLogs("kura.validators", level="WARNING") as captured:
+                BreachedPasswordValidator().validate(self.BREACHED_PASSWORD)
+        log_text = "\n".join(captured.output)
+        self.assertIn("event=auth.breach_check.unavailable", log_text)
+        self.assertNotIn(self.BREACHED_PASSWORD, log_text)
+        self.assertNotIn("CBFDA", log_text)
+
+    @override_settings(BREACH_CHECK_PROXY_URL="http://breach-proxy:8888")
+    def test_lookup_goes_through_the_proxy_when_set(self):
+        opener = self.fake_opener("")
+        with patch("kura.validators.urllib.request.build_opener", return_value=opener) as build_opener:
+            BreachedPasswordValidator().validate("a-long-unique-test-password")
+        proxy_handlers = []
+        for handler in build_opener.call_args[0]:
+            if isinstance(handler, urllib.request.ProxyHandler):
+                proxy_handlers.append(handler)
+        self.assertEqual(len(proxy_handlers), 1)
+        self.assertEqual(proxy_handlers[0].proxies, {"https": "http://breach-proxy:8888"})
+
+    @override_settings(BREACH_CHECK_PROXY_URL="", BREACH_CHECK_CA_FILE="")
+    def test_no_proxy_means_a_direct_connection(self):
+        # An empty proxy setting also ignores any HTTPS_PROXY in the environment.
+        opener = self.fake_opener("")
+        with patch("kura.validators.urllib.request.build_opener", return_value=opener) as build_opener:
+            BreachedPasswordValidator().validate("a-long-unique-test-password")
+        for handler in build_opener.call_args[0]:
+            if isinstance(handler, urllib.request.ProxyHandler):
+                self.assertEqual(handler.proxies, {})
+
+    @override_settings(BREACH_CHECK_CA_FILE="/no/such/ca-file.crt")
+    def test_missing_ca_file_fails_open_with_a_warning(self):
+        # A wrong certificate path must not break password changes (500 error).
+        with self.assertLogs("kura.validators", level="WARNING") as captured:
+            BreachedPasswordValidator().validate("a-long-unique-test-password")
+        self.assertIn("event=auth.breach_check.unavailable", "\n".join(captured.output))
+
+
+class BreachCheckProxyConfigTests(TestCase):
+    """
+    The breach-proxy container lets the web container reach only
+    api.pwnedpasswords.com, and only the web container may use it.
+    """
+
+    def setUp(self):
+        base_dir = Path(settings.BASE_DIR)
+        self.compose_text = (base_dir / "docker-compose.yml").read_text(encoding="utf-8")
+        self.proxy_settings = (base_dir / "docker" / "breach-proxy" / "tinyproxy.conf").read_text(encoding="utf-8")
+        self.allowlist = (base_dir / "docker" / "breach-proxy" / "filter").read_text(encoding="utf-8")
+        self.dockerfile = (base_dir / "docker" / "breach-proxy" / "Dockerfile").read_text(encoding="utf-8")
+
+    def test_allowlist_has_only_haveibeenpwned(self):
+        allowed_lines = []
+        for line in self.allowlist.splitlines():
+            if line.strip():
+                allowed_lines.append(line.strip())
+        self.assertEqual(allowed_lines, [r"^api\.pwnedpasswords\.com$"])
+
+    def test_proxy_refuses_everything_else(self):
+        self.assertIn("FilterDefaultDeny Yes", self.proxy_settings)
+        self.assertIn("ConnectPort 443", self.proxy_settings)
+        self.assertIn("FilterURLs Off", self.proxy_settings)
+
+    def test_only_the_breach_check_network_may_use_the_proxy(self):
+        self.assertIn("Allow 172.28.50.0/24", self.proxy_settings)
+        self.assertIn("subnet: 172.28.50.0/24", self.compose_text)
+        breach_network = self.compose_text.split("  breach_check:\n", 1)[1].split("\n  breach_check_egress:", 1)[0]
+        self.assertIn("internal: true", breach_network)
+
+    def test_proxy_runs_unprivileged_on_a_pinned_image(self):
+        self.assertIn("USER tinyproxy", self.dockerfile)
+        self.assertRegex(self.dockerfile, r"FROM alpine:[0-9.]+@sha256:[0-9a-f]{64}")
+
+    def test_web_uses_the_proxy_and_public_certificates(self):
+        self.assertIn('BREACH_CHECK_PROXY_URL: "http://breach-proxy:8888"', self.compose_text)
+        self.assertIn('BREACH_CHECK_CA_FILE: "/etc/ssl/certs/ca-certificates.crt"', self.compose_text)
+
+
+class FakeTransitVault:
+    """
+    Stands in for Vault in the answer-key tests. "Encrypting" just labels the
+    base64 text, which is enough to check that Kura sends the key through
+    Vault, with the right key name, and stores only what Vault returns.
+    """
+
+    def __init__(self):
+        self.key_names_used = []
+        self.secrets = MagicMock()
+        self.secrets.transit.encrypt_data.side_effect = self.encrypt_data
+        self.secrets.transit.decrypt_data.side_effect = self.decrypt_data
+
+    def encrypt_data(self, name, mount_point, plaintext):
+        self.key_names_used.append(name)
+        return {"data": {"ciphertext": "vault:v1:" + plaintext}}
+
+    def decrypt_data(self, name, mount_point, ciphertext):
+        self.key_names_used.append(name)
+        return {"data": {"plaintext": ciphertext.removeprefix("vault:v1:")}}
+
+
+@override_settings(VAULT_ENABLED=True)
+class AnswerKeyEncryptionTests(TestCase):
+    """
+    Exam answer keys are encrypted by Vault (key "kura-answer-keys") before they
+    are saved, and decrypted in memory only for auto-grading and editing.
+    If Vault is down, submissions still go through (to manual grading).
+    """
+
+    def setUp(self):
+        self.client = Client()
+        self.fake_vault = FakeTransitVault()
+        vault_patch = patch("kura.vault.get_vault_client", return_value=self.fake_vault)
+        vault_patch.start()
+        self.addCleanup(vault_patch.stop)
+
+        self.instructor = make_user("Instructor", mfa_enabled=True)
+        self.student = make_user("Student", mfa_enabled=True)
+        head = make_user("Department head", mfa_enabled=True)
+        department = Department.objects.create(name="Security", code="SEC", head_user=head)
+        course = Course.objects.create(
+            department=department, code="SEC101", title="Security", semester="1", academic_year=2026,
+            is_published=True, published_by=head, published_at=timezone.now(),
+        )
+        CourseStaff.objects.create(course=course, user=self.instructor, staff_role="lead_instructor")
+        module = Module.objects.create(course=course, title="Week 1", is_visible=True)
+        self.section = ModuleSection.objects.create(module=module, title="Quiz", section_type="exam")
+        now = timezone.now()
+        self.assessment = Assessment.objects.create(
+            section=self.section, title="Quiz 1", component_type=GradeComponentType.QUIZ, max_score=10,
+            max_attempts=1, opens_at=now - timezone.timedelta(hours=1), due_date=now + timezone.timedelta(days=1),
+            duration_minutes=30, created_by=self.instructor, settings_json={"autosave_interval_seconds": 15},
+            questions_json=[{"question_id": "q1", "type": "multiple_choice", "prompt": "Pick A", "points": 10,
+                             "options": [{"option_id": "a", "text": "A"}, {"option_id": "b", "text": "B"}]}],
+        )
+        ExamAnswerKey.objects.create(
+            assessment=self.assessment, created_by=self.instructor,
+            answer_key_json=encrypt_answer_key({"q1": {"correct_option_ids": ["a"]}}),
+        )
+
+    def make_submitted_attempt(self, chosen_option):
+        # A sealed attempt (time and hash set), ready for evaluate_attempt.
+        return AssessmentAttempt.objects.create(
+            assessment=self.assessment, student=self.student, attempt_no=1,
+            expires_at=timezone.now() + timezone.timedelta(minutes=30), ip_address="127.0.0.1",
+            submitted_at=timezone.now(), submission_hash="0" * 64,
+            answers_json=[{"question_id": "q1", "type": "multiple_choice", "selected_option_ids": [chosen_option]}],
+        )
+
+    def test_saved_answer_key_is_vault_ciphertext_only(self):
+        stored = ExamAnswerKey.objects.get(assessment=self.assessment).answer_key_json
+        self.assertEqual(list(stored.keys()), ["ciphertext"])
+        self.assertTrue(stored["ciphertext"].startswith("vault:v1:"))
+        self.assertNotIn("correct_option_ids", json.dumps(stored))
+        self.assertEqual(self.fake_vault.key_names_used, ["kura-answer-keys"])
+
+    def test_decrypt_gives_back_the_answer_key(self):
+        stored = ExamAnswerKey.objects.get(assessment=self.assessment).answer_key_json
+        self.assertEqual(decrypt_answer_key(stored), {"q1": {"correct_option_ids": ["a"]}})
+
+    def test_plain_answer_key_is_refused_when_vault_is_on(self):
+        with self.assertRaises(ValidationError):
+            decrypt_answer_key({"q1": {"correct_option_ids": ["a"]}})
+
+    def test_auto_grading_uses_the_decrypted_key(self):
+        attempt = self.make_submitted_attempt("a")
+        evaluate_attempt(attempt)
+        attempt.refresh_from_db()
+        self.assertEqual(attempt.status, AttemptStatus.FULLY_GRADED)
+        self.assertEqual(attempt.summary_score_json["total_score"], 10.0)
+
+    def test_vault_down_sends_attempt_to_manual_grading(self):
+        # The submission is kept and not marked as zero; an instructor grades it.
+        attempt = self.make_submitted_attempt("a")
+        self.fake_vault.secrets.transit.decrypt_data.side_effect = ConnectionError("Vault down")
+        evaluate_attempt(attempt)
+        attempt.refresh_from_db()
+        self.assertEqual(attempt.status, AttemptStatus.REQUIRES_MANUAL_GRADING)
+        self.assertIsNone(attempt.summary_score_json)
+        self.assertFalse(Grade.objects.filter(attempt=attempt).exists())
+
+    def test_assessment_builder_saves_only_ciphertext(self):
+        self.client.force_login(self.instructor)
+        now = timezone.now()
+        response = self.client.post(reverse("kura:assessment_create", kwargs={"section_id": self.section.id}), {
+            "title": "Quiz 2", "component_type": GradeComponentType.QUIZ, "delivery_mode": "online",
+            "max_score": "10", "max_attempts": 1, "duration_minutes": 30, "autosave_interval_seconds": 15,
+            "opens_at": (now - timezone.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M"),
+            "due_date": (now + timezone.timedelta(days=1)).strftime("%Y-%m-%dT%H:%M"),
+            "questions-TOTAL_FORMS": 1, "questions-INITIAL_FORMS": 0,
+            "questions-0-type": "multiple_choice", "questions-0-prompt": "Pick B", "questions-0-points": "10",
+            "questions-0-option_1": "A", "questions-0-option_2": "B", "questions-0-correct_2": "on",
+        })
+        new_assessment = Assessment.objects.get(title="Quiz 2")
+        self.assertRedirects(response, reverse("kura:assessment_detail", kwargs={"assessment_id": new_assessment.id}))
+        stored = new_assessment.answer_key.answer_key_json
+        self.assertEqual(list(stored.keys()), ["ciphertext"])
+        question_id = new_assessment.questions_json[0]["question_id"]
+        self.assertEqual(decrypt_answer_key(stored)[question_id]["correct_option_ids"], ["opt_2"])
+
+    def test_builder_saves_nothing_when_vault_is_down(self):
+        self.client.force_login(self.instructor)
+        self.fake_vault.secrets.transit.encrypt_data.side_effect = ConnectionError("Vault down")
+        now = timezone.now()
+        response = self.client.post(reverse("kura:assessment_create", kwargs={"section_id": self.section.id}), {
+            "title": "Quiz 3", "component_type": GradeComponentType.QUIZ, "delivery_mode": "online",
+            "max_score": "10", "max_attempts": 1, "duration_minutes": 30, "autosave_interval_seconds": 15,
+            "opens_at": (now - timezone.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M"),
+            "due_date": (now + timezone.timedelta(days=1)).strftime("%Y-%m-%dT%H:%M"),
+            "questions-TOTAL_FORMS": 1, "questions-INITIAL_FORMS": 0,
+            "questions-0-type": "multiple_choice", "questions-0-prompt": "Pick B", "questions-0-points": "10",
+            "questions-0-option_1": "A", "questions-0-option_2": "B", "questions-0-correct_2": "on",
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "could not be saved securely right now")
+        self.assertFalse(Assessment.objects.filter(title="Quiz 3").exists())
+
+    def test_edit_page_is_not_shown_when_vault_is_down(self):
+        self.client.force_login(self.instructor)
+        self.fake_vault.secrets.transit.decrypt_data.side_effect = ConnectionError("Vault down")
+        response = self.client.get(reverse("kura:assessment_edit", kwargs={"assessment_id": self.assessment.id}))
+        self.assertRedirects(
+            response,
+            reverse("kura:assessment_detail", kwargs={"assessment_id": self.assessment.id}),
+            fetch_redirect_response=False,
+        )
+
+    def test_command_encrypts_plain_keys_and_skips_encrypted_ones(self):
+        other = Assessment.objects.create(
+            section=self.section, title="Old quiz", component_type=GradeComponentType.QUIZ, max_score=10,
+            max_attempts=1, opens_at=timezone.now(), due_date=timezone.now() + timezone.timedelta(days=1),
+            duration_minutes=30, created_by=self.instructor,
+        )
+        ExamAnswerKey.objects.create(assessment=other, created_by=self.instructor,
+                                     answer_key_json={"q1": {"correct_option_ids": ["b"]}})
+        output = StringIO()
+        call_command("encrypt_answer_keys", stdout=output)
+        self.assertIn("Encrypted 1 answer key(s); 1 were already encrypted.", output.getvalue())
+        stored = ExamAnswerKey.objects.get(assessment=other).answer_key_json
+        self.assertEqual(decrypt_answer_key(stored), {"q1": {"correct_option_ids": ["b"]}})
+        self.assertNotIn("correct_option_ids", json.dumps(stored))
+
+
+class GradeHistoryInsertOnlyTests(TestCase):
+    """
+    Migration 0016: the application role (kura_app) may add grade history rows
+    but may not change or delete them, so the grade audit log cannot be rewritten.
+    """
+
+    def setUp(self):
+        instructor = make_user("Instructor", mfa_enabled=True)
+        student = make_user("Student", mfa_enabled=True)
+        head = make_user("Department head", mfa_enabled=True)
+        department = Department.objects.create(name="History", code="HIS", head_user=head)
+        course = Course.objects.create(department=department, code="HIS101", title="History", semester="1",
+                                       academic_year=2026)
+        module = Module.objects.create(course=course, title="Week 1")
+        section = ModuleSection.objects.create(module=module, title="Exam", section_type="exam")
+        now = timezone.now()
+        assessment = Assessment.objects.create(
+            section=section, title="Exam", component_type=GradeComponentType.EXAM, max_score=10, max_attempts=1,
+            opens_at=now, due_date=now + timezone.timedelta(days=1), duration_minutes=30, created_by=instructor,
+        )
+        attempt = AssessmentAttempt.objects.create(assessment=assessment, student=student, attempt_no=1,
+                                                   expires_at=now, ip_address="127.0.0.1")
+        self.grade = Grade.objects.create(assessment=assessment, student=student, attempt=attempt, score=7)
+        self.history = GradeHistory.objects.create(grade=self.grade, new_score=7, new_status="draft",
+                                                   changed_by=instructor)
+        self.instructor = instructor
+
+    def run_as_app_role(self, sql, parameters):
+        # Run one statement as kura_app (inside a savepoint, so a refused
+        # statement does not break the rest of the test), then switch back.
+        with connection.cursor() as cursor:
+            cursor.execute("SET ROLE kura_app;")
+            try:
+                with transaction.atomic():
+                    cursor.execute(sql, parameters)
+            finally:
+                cursor.execute("RESET ROLE;")
+
+    def test_app_role_cannot_update_history(self):
+        with self.assertRaises(DatabaseError):
+            self.run_as_app_role("UPDATE grade_history SET new_score = 10 WHERE id = %s;", [self.history.id])
+        self.history.refresh_from_db()
+        self.assertEqual(self.history.new_score, 7)
+
+    def test_app_role_cannot_delete_history(self):
+        with self.assertRaises(DatabaseError):
+            self.run_as_app_role("DELETE FROM grade_history WHERE id = %s;", [self.history.id])
+        self.assertTrue(GradeHistory.objects.filter(id=self.history.id).exists())
+
+    def test_app_role_can_still_add_history(self):
+        self.run_as_app_role(
+            "INSERT INTO grade_history (grade_id, new_score, new_status, changed_by_id, changed_at) "
+            "VALUES (%s, %s, %s, %s, NOW());",
+            [self.grade.id, 8, "draft", self.instructor.id],
+        )
+        self.assertEqual(GradeHistory.objects.filter(grade=self.grade).count(), 2)
+
+
+@override_settings(VAULT_ENABLED=False)
+class RecoveryCodeHashingTests(TestCase):
+    """
+    Recovery codes are saved only as keyed hashes (HMAC-SHA256 with SECRET_KEY),
+    so a copy of the database does not reveal them. Each code still works once,
+    at login and for grade release.
+    """
+
+    def setUp(self):
+        self.client = Client()
+        self.user = make_user("Student")
+        self.static_device = StaticDevice.objects.create(user=self.user, name="recovery", confirmed=True)
+        StaticToken.objects.create(device=self.static_device, token=hash_recovery_code("ABCD1234"))
+
+    def log_in_with_code(self, code):
+        # Step 1 (password), then step 2 (the recovery code). Returns the step 2 response.
+        self.client.post(reverse("kura:login"), {"email": self.user.email, "password": "ValidPassword123!"})
+        return self.client.post(reverse("kura:mfa_verify"), {"code": code})
+
+    def test_setup_saves_only_hashes_of_the_codes_it_shows(self):
+        new_user = make_user("Student", mfa_enabled=False)
+        self.client.force_login(new_user)
+        self.client.get(reverse("kura:mfa_setup"))
+        new_user.refresh_from_db()
+        device = TOTPDevice.objects.get(user=new_user, name="default")
+        totp = TOTP(bytes.fromhex(new_user.mfa_secret), device.step, device.t0, device.digits, device.drift)
+        totp.time = time.time()
+        self.client.post(reverse("kura:mfa_setup"), {"code": str(totp.token()).zfill(device.digits)})
+
+        # The completion page shows the 10 codes once.
+        response = self.client.get(reverse("kura:mfa_setup_complete"))
+        shown_codes = response.context["recovery_codes"]
+        self.assertEqual(len(shown_codes), 10)
+
+        # The database holds 10 hashes and none of the codes themselves.
+        saved_tokens = []
+        for static_token in StaticToken.objects.filter(device__user=new_user):
+            saved_tokens.append(static_token.token)
+        self.assertEqual(len(saved_tokens), 10)
+        for code in shown_codes:
+            self.assertNotIn(code, saved_tokens)
+            self.assertIn(hash_recovery_code(code), saved_tokens)
+
+    def test_hash_depends_on_secret_key(self):
+        # Without SECRET_KEY the hash cannot be recomputed, so the 4 billion
+        # possible codes cannot simply be tried against a stolen database.
+        normal_hash = hash_recovery_code("ABCD1234")
+        with override_settings(SECRET_KEY="a-different-secret-key-" + "x" * 40):
+            other_hash = hash_recovery_code("ABCD1234")
+        self.assertNotEqual(normal_hash, other_hash)
+        self.assertEqual(len(normal_hash), 16)
+
+    def test_code_works_once_at_login(self):
+        response = self.log_in_with_code("ABCD1234")
+        self.assertRedirects(response, reverse("kura:home"))
+        self.assertFalse(StaticToken.objects.filter(device=self.static_device).exists())
+
+        # Using the same code again fails.
+        self.client.logout()
+        response = self.log_in_with_code("ABCD1234")
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Invalid security code.")
+
+    def test_code_ignores_spaces_and_letter_case(self):
+        response = self.log_in_with_code("abcd 1234")
+        self.assertRedirects(response, reverse("kura:home"))
+
+    def test_code_saved_as_plain_text_is_refused(self):
+        # A code saved the old way (plain text) does not work any more.
+        StaticToken.objects.filter(device=self.static_device).delete()
+        StaticToken.objects.create(device=self.static_device, token="ABCD1234")
+        response = self.log_in_with_code("ABCD1234")
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Invalid security code.")
+
+
 @override_settings(VAULT_ENABLED=False)
 class VaultTOTPSeedTests(TestCase):
     """
@@ -6466,7 +6963,7 @@ class VaultTOTPSeedTests(TestCase):
 
     def test_recovery_code_still_works_when_vault_is_down(self):
         static_device = StaticDevice.objects.create(user=self.user, name="recovery", confirmed=True)
-        StaticToken.objects.create(device=static_device, token="ABCD1234")
+        StaticToken.objects.create(device=static_device, token=hash_recovery_code("ABCD1234"))
         self.client.post(reverse("kura:login"), {"email": self.user.email, "password": "ValidPassword123!"})
         with patch("kura.views.decrypt_mfa_secret", side_effect=ValidationError("Vault down")):
             response = self.client.post(reverse("kura:mfa_verify"), {"code": "ABCD1234"})
@@ -6868,7 +7365,7 @@ class EmailNotificationTests(TestCase):
     # --- password reset ---------------------------------------------------
 
     def request_reset(self, email):
-        return self.client.post(reverse("kura:password_reset_request"), {"email": email})
+        return self.client.post(reverse("kura:password_reset_request"), {"email": email, "method": "email"})
 
     def test_reset_is_queued_not_sent_and_uses_the_fixed_site_url(self):
         response = self.request_reset(self.student.email)
@@ -7126,3 +7623,921 @@ class WriteAppMetricsTests(TestCase):
         self.assertGreaterEqual(int(oldest_line.split()[1]), 120)
         # Counts only: the address must never appear in metrics.
         self.assertNotIn(student.email, text)
+
+
+class AssessmentVisibilityRulesTests(TestCase):
+    """
+    ACL-01: Students can only view or attempt assessments in published courses,
+    visible modules, and modules matching their academic target level.
+    Staff retain access even when modules are hidden or courses unpublished.
+    """
+
+    def setUp(self):
+        self.client = Client()
+        self.instructor = make_user("Instructor", mfa_enabled=True)
+        self.student = make_user("Student", mfa_enabled=True)
+        self.dept = Department.objects.create(name="Computer Science", code="CS")
+
+        self.student_profile = StudentProfile.objects.create(
+            user=self.student,
+            department=self.dept,
+            current_level="level_4",
+            matriculation_year=2026,
+        )
+
+        self.course = Course.objects.create(
+            department=self.dept,
+            code="CS101",
+            title="Intro to CS",
+            semester="1",
+            academic_year=2026,
+            is_published=True,
+            published_by=self.instructor,
+            published_at=timezone.now(),
+        )
+        CourseStaff.objects.create(
+            course=self.course,
+            user=self.instructor,
+            staff_role="lead_instructor",
+            can_release_grades=True,
+        )
+        Enrollment.objects.create(
+            course=self.course,
+            student=self.student,
+            status=EnrollmentStatus.ACTIVE,
+        )
+
+        self.module = Module.objects.create(
+            course=self.course,
+            title="Module 1",
+            is_visible=True,
+        )
+        self.section = ModuleSection.objects.create(
+            module=self.module,
+            title="Section 1",
+            section_type="coursework",
+            is_visible=True,
+        )
+
+        now = timezone.now()
+        self.assessment = Assessment.objects.create(
+            section=self.section,
+            title="Assignment 1",
+            component_type=GradeComponentType.COURSEWORK,
+            max_score=Decimal("100.00"),
+            max_attempts=3,
+            opens_at=now - timezone.timedelta(hours=1),
+            due_date=now + timezone.timedelta(hours=4),
+            duration_minutes=60,
+            questions_json=[],
+            created_by=self.instructor,
+        )
+
+    def test_student_blocked_when_module_hidden(self):
+        self.module.is_visible = False
+        self.module.save()
+        self.client.force_login(self.student)
+
+        detail_url = reverse("kura:assessment_detail", kwargs={"assessment_id": self.assessment.id})
+        response = self.client.get(detail_url)
+        self.assertEqual(response.status_code, 403)
+
+        initial_count = AssessmentAttempt.objects.count()
+        start_url = reverse("kura:assessment_attempt_start", kwargs={"assessment_id": self.assessment.id})
+        response = self.client.post(start_url)
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(AssessmentAttempt.objects.count(), initial_count)
+
+    def test_student_blocked_when_target_level_mismatch(self):
+        ModuleTargetLevel.objects.create(module=self.module, target_level="level_5")
+        self.client.force_login(self.student)
+
+        detail_url = reverse("kura:assessment_detail", kwargs={"assessment_id": self.assessment.id})
+        response = self.client.get(detail_url)
+        self.assertEqual(response.status_code, 403)
+
+        initial_count = AssessmentAttempt.objects.count()
+        start_url = reverse("kura:assessment_attempt_start", kwargs={"assessment_id": self.assessment.id})
+        response = self.client.post(start_url)
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(AssessmentAttempt.objects.count(), initial_count)
+
+    def test_student_blocked_when_course_unpublished(self):
+        self.course.is_published = False
+        self.course.save()
+        self.client.force_login(self.student)
+
+        detail_url = reverse("kura:assessment_detail", kwargs={"assessment_id": self.assessment.id})
+        response = self.client.get(detail_url)
+        self.assertEqual(response.status_code, 403)
+
+        initial_count = AssessmentAttempt.objects.count()
+        start_url = reverse("kura:assessment_attempt_start", kwargs={"assessment_id": self.assessment.id})
+        response = self.client.post(start_url)
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(AssessmentAttempt.objects.count(), initial_count)
+
+    def test_eligible_student_can_view_assessment(self):
+        self.client.force_login(self.student)
+        detail_url = reverse("kura:assessment_detail", kwargs={"assessment_id": self.assessment.id})
+        response = self.client.get(detail_url)
+        self.assertEqual(response.status_code, 200)
+
+    def test_course_staff_can_view_hidden_module_assessment(self):
+        self.module.is_visible = False
+        self.module.save()
+        self.client.force_login(self.instructor)
+        detail_url = reverse("kura:assessment_detail", kwargs={"assessment_id": self.assessment.id})
+        response = self.client.get(detail_url)
+        self.assertEqual(response.status_code, 200)
+
+
+class MfaSetupReauthTests(TestCase):
+    """
+    AUTH-02a: Users with MFA enabled must re-authenticate with their second factor
+    before the MFA setup page displays the authenticator seed or allows regenerating
+    recovery codes.
+    """
+
+    def setUp(self):
+        self.client = Client()
+        self.seed_hex = random_hex(20)
+        self.user = make_user("Student", mfa_enabled=True)
+        self.user.mfa_secret = self.seed_hex
+        self.user.save(update_fields=["mfa_secret"])
+        self.device = TOTPDevice.objects.get(user=self.user, name="default")
+
+        self.static_device = StaticDevice.objects.create(user=self.user, name="recovery", confirmed=True)
+        self.initial_token = StaticToken.objects.create(
+            device=self.static_device, token=hash_recovery_code("OLDCODE1")
+        )
+
+    def current_code(self, seed_hex, at_time=None):
+        totp = TOTP(bytes.fromhex(seed_hex), self.device.step, self.device.t0, self.device.digits, self.device.drift)
+        totp.time = at_time if at_time is not None else time.time()
+        return str(totp.token()).zfill(self.device.digits)
+
+    def test_enrolled_user_get_does_not_reveal_seed_or_qr(self):
+        self.client.force_login(self.user)
+        response = self.client.get(reverse("kura:mfa_setup"))
+        self.assertEqual(response.status_code, 200)
+        self.assertNotContains(response, "otpauth")
+        self.assertNotContains(response, "data:image/svg+xml;utf8,")
+        self.assertContains(response, "Confirm Your Identity")
+
+    def test_wrong_code_keeps_seed_hidden(self):
+        self.client.force_login(self.user)
+        with self.assertLogs("kura.security", level="WARNING") as captured:
+            response = self.client.post(reverse("kura:mfa_setup"), {"code": "000000"})
+        self.assertEqual(response.status_code, 200)
+        self.assertNotContains(response, "otpauth")
+        self.assertNotContains(response, "data:image/svg+xml;utf8,")
+        self.assertContains(response, "Invalid security code.")
+        self.assertTrue(any('event="auth.mfa.reauth_failed"' in line for line in captured.output))
+
+    def test_correct_totp_renders_setup_and_confirming_post_regenerates_codes(self):
+        self.client.force_login(self.user)
+        t0 = time.time()
+        with patch("time.time", return_value=t0):
+            code = self.current_code(self.seed_hex, at_time=t0)
+            with self.assertLogs("kura.security", level="INFO") as captured:
+                response = self.client.post(reverse("kura:mfa_setup"), {"code": code})
+        self.assertRedirects(response, reverse("kura:mfa_setup"))
+        self.assertTrue(any('event="auth.mfa.reauth_ok"' in line for line in captured.output))
+
+        # After step-up, setup page renders with QR code.
+        setup_response = self.client.get(reverse("kura:mfa_setup"))
+        self.assertEqual(setup_response.status_code, 200)
+        self.assertContains(setup_response, "data:image/svg+xml;utf8,")
+
+        # Confirming POST on the setup page with fresh time step replaces StaticToken rows.
+        t1 = t0 + 35
+        with patch("time.time", return_value=t1):
+            new_code = self.current_code(self.seed_hex, at_time=t1)
+            confirm_response = self.client.post(reverse("kura:mfa_setup"), {"code": new_code})
+        self.assertRedirects(confirm_response, reverse("kura:mfa_setup_complete"))
+
+        # Previous recovery token was deleted and replaced by 10 new tokens.
+        self.assertFalse(StaticToken.objects.filter(id=self.initial_token.id).exists())
+        self.assertEqual(StaticToken.objects.filter(device=self.static_device).count(), 10)
+
+    def test_unenrolled_user_sees_qr_code_on_first_get(self):
+        unenrolled_user = make_user("Student", mfa_enabled=False)
+        self.client.force_login(unenrolled_user)
+        response = self.client.get(reverse("kura:mfa_setup"))
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "data:image/svg+xml;utf8,")
+        self.assertContains(response, "Set up Multi-Factor Authentication")
+
+
+class RowLevelSecurityFailClosedTests(TestCase):
+    """
+    CFG-01: When RowLevelSecurityMiddleware fails to set the session user ID in PostgreSQL,
+    it must fail closed (return HTTP 503) and log an error, rather than continuing
+    with unrestricted database access.
+    """
+
+    def setUp(self):
+        self.client = Client()
+        self.student = make_user("Student", mfa_enabled=True)
+
+    def test_rls_set_failure_fails_closed_and_logs_error(self):
+        from django.db.utils import OperationalError
+
+        self.client.force_login(self.student)
+        real_cursor = connection.cursor
+
+        def failing_cursor(*args, **kwargs):
+            cursor = real_cursor(*args, **kwargs)
+            real_execute = cursor.execute
+
+            def guarded_execute(sql, params=None):
+                if isinstance(sql, str) and "SET kura.current_user_id" in sql:
+                    raise OperationalError("Simulated SET failure")
+                return real_execute(sql, params)
+
+            cursor.execute = guarded_execute
+            return cursor
+
+        with patch.object(connection, "cursor", side_effect=failing_cursor):
+            with self.assertLogs("kura.security", level="ERROR") as captured:
+                response = self.client.get(reverse("kura:student_grades"))
+            self.assertEqual(response.status_code, 503)
+            self.assertTrue(any('event="rls.context_failed"' in line for line in captured.output))
+
+    def test_normal_request_returns_200(self):
+        self.client.force_login(self.student)
+        response = self.client.get(reverse("kura:student_grades"))
+        self.assertEqual(response.status_code, 200)
+
+    def test_rls_reset_failure_logs_warning_and_closes_connection(self):
+        from django.db.utils import OperationalError
+
+        self.client.force_login(self.student)
+        real_cursor = connection.cursor
+
+        def failing_reset_cursor(*args, **kwargs):
+            cursor = real_cursor(*args, **kwargs)
+            real_execute = cursor.execute
+
+            def guarded_execute(sql, params=None):
+                if isinstance(sql, str) and "RESET kura.current_user_id" in sql:
+                    raise OperationalError("Simulated RESET failure")
+                return real_execute(sql, params)
+
+            cursor.execute = guarded_execute
+            return cursor
+
+        with patch.object(connection, "cursor", side_effect=failing_reset_cursor):
+            with patch.object(connection, "close") as mock_close:
+                with self.assertLogs("kura.security", level="WARNING") as captured:
+                    response = self.client.get(reverse("kura:student_grades"))
+                self.assertEqual(response.status_code, 200)
+                self.assertTrue(any('event="rls.reset_failed"' in line for line in captured.output))
+                mock_close.assert_called_once()
+
+
+class SessionInvalidLoggingTests(TestCase):
+    """
+    LOG-01: SessionValidationMiddleware must log a WARNING security event
+    'session.invalid' with the specific reason (deactivated, locked, revoked, expired)
+    when ending an invalid session, capturing the actor user ID before logout.
+    """
+
+    def setUp(self):
+        self.client = Client()
+        self.user = make_user("Student", mfa_enabled=True)
+        self.user_session = UserSession.objects.create(
+            user=self.user,
+            session_token_hash=secrets.token_hex(32),
+            ip_address="127.0.0.1",
+            user_agent="TestAgent",
+            expires_at=timezone.now() + timezone.timedelta(days=7),
+        )
+
+    def attach_tracked_session(self):
+        self.client.force_login(self.user)
+        session = self.client.session
+        session["user_session_id"] = str(self.user_session.id)
+        session.save()
+
+    def test_deactivated_session_is_logged_at_warning(self):
+        self.attach_tracked_session()
+        self.user.is_active = False
+        self.user.save()
+
+        with self.assertLogs("kura.security", level="WARNING") as captured:
+            response = self.client.get(reverse("kura:home"))
+        self.assertRedirects(response, reverse("kura:login"))
+        self.assertTrue(any('event="session.invalid"' in line and 'reason="deactivated"' in line for line in captured.output))
+        self.assertTrue(any(f'actor_user_id="{self.user.id}"' in line for line in captured.output))
+
+    def test_locked_session_is_logged_at_warning(self):
+        self.attach_tracked_session()
+        self.user.locked_until = timezone.now() + timezone.timedelta(hours=1)
+        self.user.save()
+
+        with self.assertLogs("kura.security", level="WARNING") as captured:
+            response = self.client.get(reverse("kura:home"))
+        self.assertRedirects(response, reverse("kura:login"))
+        self.assertTrue(any('event="session.invalid"' in line and 'reason="locked"' in line for line in captured.output))
+        self.assertTrue(any(f'actor_user_id="{self.user.id}"' in line for line in captured.output))
+
+    def test_revoked_session_is_logged_at_warning(self):
+        self.attach_tracked_session()
+        self.user_session.revoked_at = timezone.now()
+        self.user_session.save()
+
+        with self.assertLogs("kura.security", level="WARNING") as captured:
+            response = self.client.get(reverse("kura:home"))
+        self.assertRedirects(response, reverse("kura:login"))
+        self.assertTrue(any('event="session.invalid"' in line and 'reason="revoked"' in line for line in captured.output))
+        self.assertTrue(any(f'actor_user_id="{self.user.id}"' in line for line in captured.output))
+
+    def test_expired_session_is_logged_at_warning(self):
+        self.attach_tracked_session()
+        self.user_session.expires_at = timezone.now() - timezone.timedelta(minutes=5)
+        self.user_session.save()
+
+        with self.assertLogs("kura.security", level="WARNING") as captured:
+            response = self.client.get(reverse("kura:home"))
+        self.assertRedirects(response, reverse("kura:login"))
+        self.assertTrue(any('event="session.invalid"' in line and 'reason="expired"' in line for line in captured.output))
+        self.assertTrue(any(f'actor_user_id="{self.user.id}"' in line for line in captured.output))
+
+
+class PasswordChangeNotificationTests(TestCase):
+    """
+    AUTH-05: When a user changes or resets their password, a notification email
+    is queued to their address. The email must not contain the password, the reset
+    token, or any bearer link.
+    """
+
+    def setUp(self):
+        self.client = Client()
+        self.user = make_user("Student", password="OriginalPassword123!")
+
+    def test_password_change_queues_notification_email(self):
+        self.client.force_login(self.user)
+        response = self.client.post(
+            reverse("kura:password_change"),
+            {
+                "old_password": "OriginalPassword123!",
+                "new_password": "NewSecurePassword456!",
+                "confirm_password": "NewSecurePassword456!",
+            },
+        )
+        self.assertRedirects(response, reverse("kura:home"))
+
+        email = OutgoingEmail.objects.get(to_email=self.user.email)
+        self.assertIn("Your Kura password was changed. If this was not you, contact an administrator.", email.body)
+        self.assertNotIn("OriginalPassword123!", email.body)
+        self.assertNotIn("NewSecurePassword456!", email.body)
+
+    def test_password_reset_confirm_queues_notification_email(self):
+        raw_token = secrets.token_urlsafe(32)
+        token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+        PasswordResetToken.objects.create(
+            user=self.user,
+            token_hash=token_hash,
+            expires_at=timezone.now() + timezone.timedelta(minutes=30),
+        )
+
+        response = self.client.post(
+            reverse("kura:password_reset_confirm", kwargs={"token": raw_token}),
+            {
+                "new_password": "NewResetPassword789!",
+                "confirm_password": "NewResetPassword789!",
+            },
+        )
+        self.assertRedirects(response, reverse("kura:login"))
+
+        email = OutgoingEmail.objects.get(to_email=self.user.email)
+        self.assertIn("Your Kura password was changed. If this was not you, contact an administrator.", email.body)
+        self.assertNotIn(raw_token, email.body)
+        self.assertNotIn("NewResetPassword789!", email.body)
+
+    def test_failed_attempts_queue_no_email(self):
+        self.client.force_login(self.user)
+        # Failed password change (wrong old password)
+        self.client.post(
+            reverse("kura:password_change"),
+            {
+                "old_password": "WrongPassword!",
+                "new_password": "NewSecurePassword456!",
+                "confirm_password": "NewSecurePassword456!",
+            },
+        )
+        self.assertEqual(OutgoingEmail.objects.filter(to_email=self.user.email).count(), 0)
+
+        # Failed reset confirm (passwords don't match)
+        raw_token = secrets.token_urlsafe(32)
+        token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+        PasswordResetToken.objects.create(
+            user=self.user,
+            token_hash=token_hash,
+            expires_at=timezone.now() + timezone.timedelta(minutes=30),
+        )
+        self.client.post(
+            reverse("kura:password_reset_confirm", kwargs={"token": raw_token}),
+            {
+                "new_password": "Password1!",
+                "confirm_password": "Password2!",
+            },
+        )
+        self.assertEqual(OutgoingEmail.objects.filter(to_email=self.user.email).count(), 0)
+
+
+class GradeFinalizeInstructorOnlyTests(TestCase):
+    """
+    ACL-04: A user holding both the Instructor and Teaching assistant roles, but assigned
+    to the course only as a teaching assistant, must not finalize grades.
+    """
+
+    def setUp(self):
+        self.client = Client()
+        self.head = make_user("Department head")
+        self.student = make_user("Student")
+        self.dual_role_user = make_user("Instructor")
+        ta_role, _ = Role.objects.get_or_create(name="Teaching assistant")
+        UserRole.objects.get_or_create(user=self.dual_role_user, role=ta_role)
+        self.co_instructor = make_user("Instructor")
+
+        self.dept = Department.objects.create(name="Sociology", code="SOCI", head_user=self.head)
+        StudentProfile.objects.create(
+            user=self.student, department=self.dept, current_level="level_4", matriculation_year=2026
+        )
+        self.course = Course.objects.create(
+            department=self.dept,
+            code="SOCI101",
+            title="Introduction to Sociology",
+            semester="1",
+            academic_year=2026,
+            is_published=True,
+            published_by=self.head,
+            published_at=timezone.now(),
+        )
+        # The dual-role user is assigned only as a TA, which must not allow finalizing.
+        CourseStaff.objects.create(course=self.course, user=self.dual_role_user, staff_role="teaching_assistant")
+        CourseStaff.objects.create(course=self.course, user=self.co_instructor, staff_role="co_instructor")
+        Enrollment.objects.create(course=self.course, student=self.student, status=EnrollmentStatus.ACTIVE)
+
+        self.module = Module.objects.create(course=self.course, title="Foundations", is_visible=True)
+        self.section = ModuleSection.objects.create(module=self.module, title="Midterm", section_type="exam")
+        self.assessment = Assessment.objects.create(
+            section=self.section,
+            title="Midterm Exam",
+            component_type=GradeComponentType.EXAM,
+            max_score=Decimal("100.00"),
+            max_attempts=1,
+            opens_at=timezone.now(),
+            due_date=timezone.now() + timezone.timedelta(hours=1),
+            duration_minutes=60,
+            created_by=self.co_instructor,
+        )
+        self.attempt = AssessmentAttempt.objects.create(
+            assessment=self.assessment,
+            student=self.student,
+            attempt_no=1,
+            status=AttemptStatus.FULLY_GRADED,
+            expires_at=timezone.now(),
+            ip_address="127.0.0.1",
+        )
+        self.grade = Grade.objects.create(
+            assessment=self.assessment,
+            student=self.student,
+            attempt=self.attempt,
+            grader=self.dual_role_user,
+            score=Decimal("80.00"),
+            status=GradeStatus.DRAFT,
+        )
+
+    def test_dual_role_ta_cannot_finalize_grade(self):
+        # Instructor+TA with only a teaching_assistant assignment is refused.
+        self.client.force_login(self.dual_role_user)
+        response = self.client.post(reverse("kura:grade_finalize", kwargs={"grade_id": self.grade.id}))
+        self.assertEqual(response.status_code, 403)
+
+        self.grade.refresh_from_db()
+        self.assertEqual(self.grade.status, GradeStatus.DRAFT)
+        self.assertFalse(GradeHistory.objects.filter(grade=self.grade).exists())
+
+    def test_co_instructor_can_finalize_grade(self):
+        # A co-instructor on the course still finalizes successfully.
+        self.client.force_login(self.co_instructor)
+        response = self.client.post(reverse("kura:grade_finalize", kwargs={"grade_id": self.grade.id}))
+        self.assertRedirects(response, reverse("kura:course_grades", kwargs={"course_id": self.course.id}))
+
+        self.grade.refresh_from_db()
+        self.assertEqual(self.grade.status, GradeStatus.FINALIZED)
+        self.assertTrue(GradeHistory.objects.filter(grade=self.grade, new_status=GradeStatus.FINALIZED).exists())
+
+
+class UserRolesInputValidationTests(TestCase):
+    """
+    INP-03: Invalid role-management input must be rejected without an HTTP 500
+    and without changing any UserRole rows.
+    """
+
+    def setUp(self):
+        self.client = Client()
+        self.admin = make_user("Admin")
+        self.target_user = User.objects.create_user(email="role_target@example.com", password="Password12345!")
+        self.instructor_role = Role.objects.get(name="Instructor")
+        self.roles_url = reverse("kura:user_roles", kwargs={"user_id": self.target_user.id})
+
+    def test_non_numeric_role_id_is_rejected(self):
+        # A malformed role_id used to raise ValueError and return HTTP 500.
+        self.client.force_login(self.admin)
+        before = UserRole.objects.filter(user=self.target_user).count()
+
+        response = self.client.post(self.roles_url, {"action": "assign", "role_id": "abc"})
+
+        self.assertNotEqual(response.status_code, 500)
+        self.assertRedirects(response, self.roles_url)
+        self.assertEqual(UserRole.objects.filter(user=self.target_user).count(), before)
+
+    def test_unknown_action_is_rejected(self):
+        # An action outside assign/remove must not change roles.
+        self.client.force_login(self.admin)
+        before = UserRole.objects.filter(user=self.target_user).count()
+
+        response = self.client.post(self.roles_url, {"action": "bogus", "role_id": self.instructor_role.id})
+
+        self.assertRedirects(response, self.roles_url)
+        self.assertEqual(UserRole.objects.filter(user=self.target_user).count(), before)
+
+
+class DownloadFilenameHeaderTests(TestCase):
+    """
+    CFG-07: A stored filename must not be able to inject extra Content-Disposition
+    parameters, and non-ASCII names must be encoded safely.
+    """
+
+    def make_stored_file(self, filename):
+        # Build the smallest valid StoredFile plus its binary content.
+        uploader = make_user("Instructor")
+        stored_file = StoredFile.objects.create(
+            uploaded_by=uploader,
+            original_filename=filename,
+            mime_type="application/pdf",
+            size_bytes=12,
+            sha256_hash="a" * 64,
+        )
+        FileContent.objects.create(file=stored_file, content=b"%PDF-1.4 test")
+        return stored_file
+
+    def test_quote_and_parameter_text_stays_inside_the_filename(self):
+        stored_file = self.make_stored_file('a"; filename*=UTF-8\'\'evil.html')
+
+        response = create_download_response(stored_file)
+        header = response["Content-Disposition"]
+
+        self.assertTrue(header.startswith("attachment"))
+        # The double quote is escaped, so it cannot end the filename early.
+        self.assertIn('\\"', header)
+
+        # Parse the header: the injected text must be part of the filename value,
+        # not a separate filename* parameter.
+        from email.message import Message
+
+        message = Message()
+        message["Content-Disposition"] = header
+        params = message.get_params(header="content-disposition") or []
+        parameter_names = [name.lower() for name, _value in params]
+        self.assertNotIn("filename*", parameter_names)
+
+    def test_plain_filename_header(self):
+        stored_file = self.make_stored_file("notes.pdf")
+
+        response = create_download_response(stored_file)
+
+        self.assertEqual(response["Content-Disposition"], 'attachment; filename="notes.pdf"')
+        self.assertEqual(response["X-Content-Type-Options"], "nosniff")
+
+
+class NoStoreAndAutocompleteTests(TestCase):
+    """
+    LOG-06: Every authenticated response is marked no-store, including the
+    must-change-password onboarding path, and one-time codes carry the right
+    autocomplete hint.
+    """
+
+    def setUp(self):
+        self.client = Client()
+        self.user = make_user("Student", mfa_enabled=True)
+
+    def test_must_change_password_page_is_not_cacheable(self):
+        # The early-return path used to skip the Cache-Control header.
+        self.user.must_change_password = True
+        self.user.save(update_fields=["must_change_password"])
+        self.client.force_login(self.user)
+
+        response = self.client.get(reverse("kura:password_change"))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("no-store", response["Cache-Control"])
+
+    def test_grade_release_otp_has_one_time_code_autocomplete(self):
+        from .forms import GradeReleaseForm
+
+        self.assertIn('autocomplete="one-time-code"', str(GradeReleaseForm()))
+
+    def test_proctor_code_has_autocomplete_off(self):
+        from .forms import AssessmentAttemptStartForm
+
+        self.assertIn('autocomplete="off"', str(AssessmentAttemptStartForm()))
+
+
+class PasswordReuseTests(TestCase):
+    """
+    AUTH-06: A new password must differ from the account's current password,
+    both on the change form and on the reset confirm form.
+    """
+
+    def setUp(self):
+        self.client = Client()
+        self.password = "OriginalPassword123!"
+        self.user = make_user("Student", password=self.password, mfa_enabled=True)
+
+    def test_change_form_rejects_current_password(self):
+        self.client.force_login(self.user)
+        response = self.client.post(
+            reverse("kura:password_change"),
+            {
+                "old_password": self.password,
+                "new_password": self.password,
+                "confirm_password": self.password,
+            },
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(
+            "Choose a password you have not used for this account.",
+            response.context["form"].errors["new_password"],
+        )
+
+        self.user.refresh_from_db()
+        self.assertTrue(self.user.check_password(self.password))
+
+    def test_reset_confirm_form_rejects_current_password(self):
+        raw_token = secrets.token_urlsafe(32)
+        PasswordResetToken.objects.create(
+            user=self.user,
+            token_hash=hashlib.sha256(raw_token.encode("utf-8")).hexdigest(),
+            expires_at=timezone.now() + timezone.timedelta(minutes=30),
+        )
+
+        response = self.client.post(
+            reverse("kura:password_reset_confirm", kwargs={"token": raw_token}),
+            {
+                "new_password": self.password,
+                "confirm_password": self.password,
+            },
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(
+            "Choose a password you have not used for this account.",
+            response.context["form"].errors["new_password"],
+        )
+
+        self.user.refresh_from_db()
+        self.assertTrue(self.user.check_password(self.password))
+
+
+class OldPasswordThrottleTests(TestCase):
+    """
+    AUTH-07: Wrong current passwords on the change form count as failures and
+    the account is refused after AXES_FAILURE_LIMIT attempts.
+    """
+
+    def setUp(self):
+        self.client = Client()
+        self.password = "OriginalPassword123!"
+        self.user = make_user("Student", password=self.password, mfa_enabled=True)
+        self.url = reverse("kura:password_change")
+
+    def test_wrong_current_password_is_throttled(self):
+        self.client.force_login(self.user)
+
+        # Five wrong current passwords reach the axes limit.
+        for _attempt in range(5):
+            self.client.post(
+                self.url,
+                {
+                    "old_password": "WrongPassword999!",
+                    "new_password": "NewSecurePassword456!",
+                    "confirm_password": "NewSecurePassword456!",
+                },
+            )
+
+        # The sixth request is refused even though the old password is now correct.
+        response = self.client.post(
+            self.url,
+            {
+                "old_password": self.password,
+                "new_password": "NewSecurePassword456!",
+                "confirm_password": "NewSecurePassword456!",
+            },
+        )
+
+        self.assertIn(response.status_code, (200, 403, 429))
+        if response.status_code == 200:
+            self.assertIn("old_password", response.context["form"].errors)
+
+        self.user.refresh_from_db()
+        self.assertTrue(self.user.check_password(self.password))
+
+    def test_correct_current_password_still_changes(self):
+        # A fresh account with the right current password is not affected.
+        self.client.force_login(self.user)
+        new_password = "NewSecurePassword456!"
+
+        response = self.client.post(
+            self.url,
+            {
+                "old_password": self.password,
+                "new_password": new_password,
+                "confirm_password": new_password,
+            },
+        )
+
+        self.assertRedirects(response, reverse("kura:home"))
+        self.user.refresh_from_db()
+        self.assertTrue(self.user.check_password(new_password))
+
+
+class UploadExtensionMatchTests(TestCase):
+    """
+    INP-01: The filename extension must match the type libmagic detects, so a
+    valid PDF renamed to .html is not stored under a web-page extension.
+    """
+
+    def setUp(self):
+        self.instructor = make_user("Instructor")
+        self.pdf_bytes = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF"
+
+    @patch("kura.files.scan_file_for_malware")
+    def test_pdf_bytes_with_html_extension_are_rejected(self, mock_scan):
+        before = StoredFile.objects.count()
+
+        with self.assertRaises(ValidationError):
+            validate_and_save_upload(SimpleUploadedFile("x.html", self.pdf_bytes), self.instructor)
+
+        self.assertEqual(StoredFile.objects.count(), before)
+
+    @patch("kura.files.scan_file_for_malware")
+    def test_matching_pdf_extension_is_accepted(self, mock_scan):
+        stored = validate_and_save_upload(SimpleUploadedFile("report.pdf", self.pdf_bytes), self.instructor)
+
+        self.assertEqual(stored.original_filename, "report.pdf")
+        self.assertEqual(stored.mime_type, "application/pdf")
+
+    @patch("kura.files.scan_file_for_malware")
+    def test_uppercase_pdf_extension_is_accepted(self, mock_scan):
+        stored = validate_and_save_upload(SimpleUploadedFile("REPORT.PDF", self.pdf_bytes), self.instructor)
+
+        self.assertEqual(stored.original_filename, "REPORT.PDF")
+
+
+class FreeTextLengthLimitTests(TestCase):
+    """
+    INP-04: Free-text form fields have a length limit, so an over-long value
+    gives a form error instead of being stored.
+    """
+
+    def setUp(self):
+        self.client = Client()
+        self.head = make_user("Department head")
+        self.instructor = make_user("Instructor")
+        self.student = make_user("Student")
+        self.dept = Department.objects.create(name="Law", code="LAW", head_user=self.head)
+        StudentProfile.objects.create(
+            user=self.student, department=self.dept, current_level="level_4", matriculation_year=2026
+        )
+        self.course = Course.objects.create(
+            department=self.dept,
+            code="LAW101",
+            title="Contract Law",
+            semester="1",
+            academic_year=2026,
+            is_published=True,
+            published_by=self.head,
+            published_at=timezone.now(),
+        )
+        CourseStaff.objects.create(
+            course=self.course, user=self.instructor, staff_role="lead_instructor", can_release_grades=True
+        )
+        Enrollment.objects.create(course=self.course, student=self.student, status=EnrollmentStatus.ACTIVE)
+
+        self.module = Module.objects.create(course=self.course, title="Formation", is_visible=True)
+        self.section = ModuleSection.objects.create(module=self.module, title="Essay", section_type="exam")
+        self.assessment = Assessment.objects.create(
+            section=self.section,
+            title="Essay",
+            component_type=GradeComponentType.EXAM,
+            max_score=Decimal("100.00"),
+            max_attempts=1,
+            opens_at=timezone.now(),
+            due_date=timezone.now() + timezone.timedelta(hours=1),
+            duration_minutes=60,
+            created_by=self.instructor,
+        )
+        attempt = AssessmentAttempt.objects.create(
+            assessment=self.assessment,
+            student=self.student,
+            attempt_no=1,
+            status=AttemptStatus.FULLY_GRADED,
+            expires_at=timezone.now(),
+            ip_address="127.0.0.1",
+        )
+        self.grade = Grade.objects.create(
+            assessment=self.assessment,
+            student=self.student,
+            attempt=attempt,
+            score=Decimal("70.00"),
+            status=GradeStatus.RELEASED,
+        )
+
+    def test_overlong_appeal_reason_is_rejected(self):
+        self.client.force_login(self.student)
+
+        response = self.client.post(
+            reverse("kura:grade_appeal_create", kwargs={"grade_id": self.grade.id}),
+            {"reason": "a" * 5001},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("reason", response.context["form"].errors)
+        self.assertFalse(GradeAppeal.objects.filter(grade=self.grade).exists())
+
+    def test_overlong_manual_attendance_reason_is_rejected(self):
+        from .forms import ManualAttendanceForm
+
+        form = ManualAttendanceForm(
+            data={
+                "student": self.student.id,
+                "status": AttendanceStatus.PRESENT,
+                "override_reason": "a" * 5001,
+            }
+        )
+
+        self.assertFalse(form.is_valid())
+        self.assertIn("override_reason", form.errors)
+
+
+class AdminSettingsAuditLogTests(TestCase):
+    """
+    LOG-02: A successful admin settings save writes an audit event that names
+    only the saved object's ID.
+    """
+
+    def setUp(self):
+        self.client = Client()
+        self.admin = make_user("Admin", mfa_enabled=True)
+
+    def test_department_save_is_logged(self):
+        self.client.force_login(self.admin)
+
+        with self.assertLogs("kura.security", level="INFO") as captured:
+            response = self.client.post(
+                reverse("kura:staff_settings"),
+                {"kind": "department", "code": "PHYS", "name": "Physics"},
+            )
+
+        self.assertRedirects(response, reverse("kura:staff_settings"))
+        department = Department.objects.get(code="PHYS")
+        output = "\n".join(captured.output)
+        self.assertIn("admin.department.saved", output)
+        self.assertIn(str(department.pk), output)
+        # The audit line must not carry the department's free-text name.
+        self.assertNotIn("Physics", output)
+
+
+class InvalidInputLoggingTests(TestCase):
+    """
+    LOG-03: A rejected admin form logs input.invalid with the form and field
+    names, and never the submitted value.
+    """
+
+    def setUp(self):
+        self.client = Client()
+        self.admin = make_user("Admin", mfa_enabled=True)
+
+    def test_invalid_department_is_logged_without_values(self):
+        self.client.force_login(self.admin)
+        marker = "ZZ-unique-marker"
+
+        with self.assertLogs("kura.security", level="WARNING") as captured:
+            response = self.client.post(
+                reverse("kura:staff_settings"),
+                {"kind": "department", "code": "", "name": marker},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        output = "\n".join(captured.output)
+        self.assertIn("input.invalid", output)
+        self.assertIn("DepartmentForm", output)
+        self.assertIn("code", output)
+        self.assertNotIn(marker, output)
