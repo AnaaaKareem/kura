@@ -17,12 +17,14 @@ urlpatterns = [
     path("password/reset/<str:token>/", views.password_reset_confirm_view, name="password_reset_confirm"),
     # Multi-factor authentication routes
     path("mfa/setup/", views.mfa_setup_view, name="mfa_setup"),
+    path("mfa/confirm/", views.mfa_reauth_view, name="mfa_reauth"),
     path("mfa/complete/", views.mfa_setup_complete_view, name="mfa_setup_complete"),
     # Passkey (WebAuthn / FIDO2) management routes
     path("passkeys/", views.passkey_manage_view, name="passkey_manage"),
     path("passkeys/<int:key_id>/delete/", views.passkey_delete_view, name="passkey_delete"),
     # User sessions management
     path("account/sessions/", views.user_sessions_view, name="user_sessions"),
+    path("account/sessions/<uuid:session_id>/revoke/", views.user_session_revoke_view, name="user_session_revoke"),
     path("admin/sessions/", views.admin_sessions_view, name="admin_sessions"),
     path("admin/quarantine/", views.quarantine_list_view, name="quarantine_list"),
     path(

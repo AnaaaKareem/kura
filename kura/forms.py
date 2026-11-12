@@ -1,5 +1,7 @@
 from django import forms
+from django.conf import settings
 from django.contrib.auth import authenticate
+from django.contrib.auth.hashers import check_password
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
 from .models import (
@@ -15,6 +17,7 @@ from .models import (
     Room,
     GradeComponentType,
     EnrollmentStatus,
+    PasswordHistory,
     Role,
     SectionType,
     SemesterType,
@@ -22,6 +25,18 @@ from .models import (
     User,
     validate_cidr,
 )
+
+
+def password_was_used_recently(user, raw_password):
+    """Return True if raw_password matches the current password or recent history (AUTH-06)."""
+    if user.check_password(raw_password):
+        return True
+    history_limit = getattr(settings, "PASSWORD_HISTORY_COUNT", 5)
+    recent_hashes = PasswordHistory.objects.filter(user=user).order_by("-created_at", "-id")[:history_limit]
+    for entry in recent_hashes:
+        if check_password(raw_password, entry.password_hash):
+            return True
+    return False
 
 
 class AdminCourseFilterForm(forms.Form):
@@ -213,9 +228,9 @@ class PasswordChangeForm(forms.Form):
         if new_password and confirm_password and new_password != confirm_password:
             self.add_error("confirm_password", "The two password fields did not match.")
 
-        # Refuse a new password that is the same as the current one (AUTH-06).
-        if new_password and self.user.check_password(new_password):
-            self.add_error("new_password", "Choose a password you have not used for this account.")
+        # Refuse reusing the current password or any recent password in history (AUTH-06).
+        if new_password and password_was_used_recently(self.user, new_password):
+            self.add_error("new_password", "Choose a password you have not used recently.")
 
         # Run configured Django password validators on the new password.
         if new_password:
@@ -229,7 +244,8 @@ class PasswordChangeForm(forms.Form):
 
 class PasswordResetRequestForm(forms.Form):
     """
-    Form to start a password reset, by authenticator code (default) or email link.
+    Form to start a password reset. Kura always emails a reset link (AUTH-03);
+    users with MFA must also enter a second-factor code after opening it.
     """
 
     # Email address associated with the account.
@@ -244,18 +260,14 @@ class PasswordResetRequestForm(forms.Form):
         ),
     )
 
-    # How the user proves who they are. Two-factor is the default.
-    method = forms.ChoiceField(
-        label="Verify with",
-        choices=[
-            ("authenticator", "Authenticator app or recovery code (recommended)"),
-            ("email", "Email me a reset link"),
-        ],
-        initial="authenticator",
-        widget=forms.RadioSelect,
-    )
 
-    # Only needed for the authenticator method.
+class PasswordResetConfirmForm(forms.Form):
+    """
+    Form to set a new password after opening a valid reset link.
+    """
+
+    # Second-factor code. The view requires it when the account has MFA, so a
+    # stolen inbox alone is not enough to take over the account (AUTH-03).
     code = forms.CharField(
         label="Authenticator or recovery code",
         required=False,
@@ -268,19 +280,6 @@ class PasswordResetRequestForm(forms.Form):
             }
         ),
     )
-
-    def clean(self):
-        """Require the code when the authenticator method is chosen."""
-        cleaned = super().clean()
-        if cleaned.get("method") == "authenticator" and not cleaned.get("code", "").strip():
-            self.add_error("code", "Enter your authenticator or recovery code.")
-        return cleaned
-
-
-class PasswordResetConfirmForm(forms.Form):
-    """
-    Form to set a new password after opening a valid reset link.
-    """
 
     # New password meeting security requirements.
     new_password = forms.CharField(
@@ -323,9 +322,9 @@ class PasswordResetConfirmForm(forms.Form):
         if new_password and confirm_password and new_password != confirm_password:
             self.add_error("confirm_password", "The two password fields did not match.")
 
-        # Refuse a new password that is the same as the current one (AUTH-06).
-        if new_password and self.user.check_password(new_password):
-            self.add_error("new_password", "Choose a password you have not used for this account.")
+        # Refuse reusing the current password or any recent password in history (AUTH-06).
+        if new_password and password_was_used_recently(self.user, new_password):
+            self.add_error("new_password", "Choose a password you have not used recently.")
 
         # Run validators against password rules.
         if new_password:

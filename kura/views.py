@@ -3,7 +3,6 @@ import html
 import ipaddress
 import json
 import logging
-import re
 import secrets
 import time
 import urllib.parse
@@ -22,11 +21,12 @@ from django.core.cache import caches
 from django.db import transaction
 from django.db.models import Avg, Prefetch, Q, Value
 from django.db.models.functions import Concat
-from django.http import HttpResponse, HttpResponseForbidden, HttpResponseNotAllowed
+from django.http import HttpResponse, HttpResponseForbidden, HttpResponseNotAllowed, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.utils import timezone
 from django.utils.crypto import salted_hmac
+from django.utils.http import url_has_allowed_host_and_scheme
 from django_otp.plugins.otp_static.models import StaticDevice, StaticToken
 from django_otp.oath import TOTP
 from django_otp.plugins.otp_totp.models import TOTPDevice
@@ -82,6 +82,7 @@ from .forms import (
     TAAssignForm,
     UserRoleChangeForm,
 )
+from .logging_utils import get_client_ip, log_invalid_form, log_security_event
 from .models import (
     OutgoingEmail,
     QuarantinedFile,
@@ -116,6 +117,7 @@ from .models import (
     ModuleAttendanceSession,
     ModuleSection,
     ModuleTargetLevel,
+    PasswordHistory,
     PasswordResetToken,
     Role,
     Schedule,
@@ -132,6 +134,7 @@ from .permissions import (
     can_access_learning_records,
     can_manage_quarantine,
     can_release_grades,
+    has_fresh_second_factor,
     has_role,
     is_course_instructor,
     is_course_staff,
@@ -143,8 +146,6 @@ from .permissions import (
 )
 from .templatetags.markdown import render_markdown
 from .vault import decrypt_answer_key, decrypt_mfa_secret, encrypt_answer_key, encrypt_mfa_secret
-
-security_logger = logging.getLogger("kura.security")
 
 # Keep work-area links on the dashboard and only show areas for assigned roles.
 DASHBOARD_CARDS_BY_ROLE = {
@@ -210,90 +211,6 @@ def axes_lockout_callable(request, credentials=None):
     # Axes returns this 403 directly, so log it here instead of relying on handler403.
     log_security_event(request, "access.denied", {"reason": "axes_lockout"}, logging.WARNING)
     return HttpResponseForbidden("Account temporarily locked due to repeated failures. Please try again later.")
-
-
-def get_client_ip(request):
-    """
-    Returns the IP address of the real visitor.
-    Used by: session records, rate limits, attendance, assessment lab checks,
-    the rate-limit middleware, and django-axes (AXES_CLIENT_IP_CALLABLE).
-    Security: the X-Real-IP header is only trusted when TRUST_PROXY_IP_HEADER is
-    on (only the WAF can reach Gunicorn then). The value must be a valid IP
-    address, otherwise we fall back to REMOTE_ADDR, so a forged or garbage
-    header can never be stored or used.
-    """
-    # The address of whatever connected to Django (the WAF in production).
-    remote_addr = request.META.get("REMOTE_ADDR") or "127.0.0.1"
-
-    # Without a trusted proxy in front, the header could be faked: ignore it.
-    if not settings.TRUST_PROXY_IP_HEADER:
-        return remote_addr
-
-    # Use the visitor's address sent by the WAF, if it is a real IP address.
-    header_value = request.META.get("HTTP_X_REAL_IP", "").strip()
-    try:
-        return str(ipaddress.ip_address(header_value))
-    except ValueError:
-        return remote_addr
-
-
-def log_security_event(request, event, details, level=logging.INFO):
-    """Write one escaped, searchable security event without logging secrets.
-
-    The actor is named actor_user_id so event details can separately identify
-    the affected user without creating duplicate logfmt keys.
-    """
-    # The proxy creates lowercase hexadecimal IDs; reject anything else before logging it.
-    request_id = "-"
-    if request is not None:
-        received_request_id = request.META.get("HTTP_X_REQUEST_ID", "")
-        if re.fullmatch(r"[0-9a-f]{32}", received_request_id):
-            request_id = received_request_id
-
-    # Password-reset URLs contain bearer tokens, so replace the token before writing the path.
-    path = "-"
-    if request is not None:
-        path = re.sub(r"^/password/reset/[^/]+/", "/password/reset/<redacted>/", request.path)
-
-    # Record the request context while distinguishing the actor from event subjects.
-    parts = ["event=" + json.dumps(str(event))]
-    if request is not None:
-        actor_user_id = "anonymous"
-        if hasattr(request, "user") and request.user.is_authenticated:
-            actor_user_id = str(request.user.id)
-        parts.extend(
-            [
-                "ip=" + json.dumps(get_client_ip(request)),
-                "actor_user_id=" + json.dumps(actor_user_id),
-                "request_id=" + json.dumps(request_id),
-                "path=" + json.dumps(path),
-                "method=" + json.dumps(request.method),
-            ]
-        )
-
-    # Sort fields and encode after limiting their size, keeping every value valid JSON.
-    for key in sorted(details):
-        value = json.dumps(str(details[key])[:500])
-        parts.append(str(key) + "=" + value)
-
-    # Join first so untrusted values are never used as a logging format string.
-    line = " ".join(parts)
-    security_logger.log(level, line)
-
-
-def log_invalid_form(request, form):
-    """Record a rejected form without writing any submitted value.
-
-    Who calls it: views that validate a security-relevant admin or auth form.
-    Security: logs only the form class name and the names of the invalid fields,
-    so a typed password, email or free-text value never reaches the log (LOG-03).
-    """
-    log_security_event(
-        request,
-        "input.invalid",
-        {"form": form.__class__.__name__, "fields": sorted(form.errors.keys())},
-        logging.WARNING,
-    )
 
 
 def permission_denied_view(request, exception):
@@ -466,10 +383,11 @@ def hash_recovery_code(code):
     return full_hash[:16]
 
 
+# ACL-06: concurrent sessions are allowed by owner decision; users can see and revoke them at account/sessions/
 def create_user_session(request, user):
     """
     Creates a new tracked UserSession record for an authenticated user.
-    Records client IP address, browser user-agent, and a 14-day expiry.
+    Records client IP address, browser user-agent, and the absolute expiry (ACL-07).
     """
     # Generate random bytes for the session bearer token hash.
     raw_token = secrets.token_hex(32)
@@ -481,8 +399,8 @@ def create_user_session(request, user):
     # Read the client browser user agent string.
     user_agent = request.META.get("HTTP_USER_AGENT", "")[:255]
 
-    # Set expiry to 14 days from now.
-    expires_at = timezone.now() + timezone.timedelta(days=14)
+    # Set absolute session expiry from SESSION_ABSOLUTE_HOURS (ACL-07).
+    expires_at = timezone.now() + timezone.timedelta(hours=settings.SESSION_ABSOLUTE_HOURS)
 
     # Save session record to the database.
     user_session = UserSession.objects.create(
@@ -519,77 +437,40 @@ def login_view(request):
             # Authenticate credentials against configured backends and axes.
             user = authenticate(request, email=email, password=password)
 
-            # Reveal account status only after the submitted password is correct.
+            # AUTH-01 / AUTH-04: every failed sign-in gets the same message and
+            # costs the same work. Kura does not check the password a second
+            # time to explain a lock or deactivation, because that told an
+            # attacker the password was right and made known emails slower to
+            # answer than unknown ones. The real reason goes to the log only.
             if user is None:
-                password_matched_user = User.objects.filter(email__iexact=email).first()
-                if password_matched_user and password_matched_user.check_password(password):
-                    # Explain deactivation only to someone who proved they know the password.
-                    if not password_matched_user.is_active:
-                        log_security_event(
-                            request,
-                            "auth.login.failed",
-                            {"login_identifier": email[:254], "reason": "deactivated"},
-                            logging.WARNING,
-                        )
-                        messages.error(request, "This account has been deactivated. Contact the administrator.")
-                        return render(request, "kura/accounts/login.html", {"form": form})
-
-                    # Include the lock expiry so a locked user knows when to try again.
-                    if password_matched_user.locked_until and password_matched_user.locked_until > timezone.now():
-                        log_security_event(
-                            request,
-                            "auth.login.failed",
-                            {"login_identifier": email[:254], "reason": "locked"},
-                            logging.WARNING,
-                        )
-                        lock_time = timezone.localtime(password_matched_user.locked_until).strftime("%d %b, %H:%M")
-                        messages.error(request, f"This account is currently locked until {lock_time}.")
-                        return render(request, "kura/accounts/login.html", {"form": form})
-
-                    # Keep automatic Axes lockouts understandable without exposing account details to wrong passwords.
-                    is_locked_by_axes = AxesProxyHandler.is_locked(request, {"username": email})
-                    if is_locked_by_axes:
-                        request.axes_locked_out = False
-                        log_security_event(
-                            request,
-                            "auth.login.failed",
-                            {"login_identifier": email[:254], "reason": "axes_lockout"},
-                            logging.WARNING,
-                        )
-                        messages.error(request, "This account is currently locked. Contact the administrator.")
-                        return render(request, "kura/accounts/login.html", {"form": form})
-
-                # Keep the same response for unknown emails and incorrect passwords.
+                reason = "bad_credentials"
+                known_user = User.objects.filter(email__iexact=email).first()
+                if known_user and not known_user.is_active:
+                    reason = "inactive"
+                elif known_user and known_user.locked_until and known_user.locked_until > timezone.now():
+                    reason = "locked"
+                elif AxesProxyHandler.is_locked(request, {"username": email}):
+                    reason = "axes_lockout"
                 log_security_event(
                     request,
                     "auth.login.failed",
-                    {"login_identifier": email[:254], "reason": "bad_credentials"},
+                    {"login_identifier": email[:254], "reason": reason},
                     logging.WARNING,
                 )
                 messages.error(request, "Invalid email or password.")
                 return render(request, "kura/accounts/login.html", {"form": form})
 
-            # Catch an account status change that happened just after authentication.
-            if not user.is_active:
+            # Catch an account status change that happened just after
+            # authentication. Same generic message as above.
+            locked_now = user.locked_until and user.locked_until > timezone.now()
+            if not user.is_active or locked_now:
                 log_security_event(
                     request,
                     "auth.login.failed",
-                    {"login_identifier": email[:254], "reason": "inactive"},
+                    {"login_identifier": email[:254], "reason": "status_changed"},
                     logging.WARNING,
                 )
-                messages.error(request, "This account has been deactivated. Contact the administrator.")
-                return render(request, "kura/accounts/login.html", {"form": form})
-
-            # Show the lock expiry if an administrator locked the account during authentication.
-            if user.locked_until and user.locked_until > timezone.now():
-                log_security_event(
-                    request,
-                    "auth.login.failed",
-                    {"login_identifier": email[:254], "reason": "locked"},
-                    logging.WARNING,
-                )
-                lock_time = timezone.localtime(user.locked_until).strftime("%d %b, %H:%M")
-                messages.error(request, f"This account is currently locked until {lock_time}.")
+                messages.error(request, "Invalid email or password.")
                 return render(request, "kura/accounts/login.html", {"form": form})
 
             log_security_event(request, "auth.login.password_ok", {"user_id": user.id})
@@ -694,8 +575,29 @@ def mfa_login_callback(request, username):
     Callback executed by django-mfa2 upon successful FIDO2 / Passkey authentication.
     Who can use it: System internal auth callback.
     Security: Establishes session for the authenticated user and cleans up pre-mfa markers.
+    Refuses the login unless the passkey belongs to the same user who passed the
+    password step (pre_mfa_user_id), and that user is still active and not locked.
     """
     user = get_object_or_404(User, email=username)
+
+    # django-mfa2 works out the user from the passkey itself, and its sign-in
+    # endpoints are public. Without this check a passkey alone could sign in
+    # (skipping the password step), or sign in as a different user than the one
+    # who typed their password. The spec requires password plus second factor.
+    pre_mfa_user_id = request.session.get("pre_mfa_user_id")
+    locked = user.locked_until and user.locked_until > timezone.now()
+    if pre_mfa_user_id != str(user.id) or not user.is_active or locked:
+        log_security_event(
+            request,
+            "auth.mfa.failed",
+            {"method": "passkey", "reason": "not_allowed"},
+            level=logging.WARNING,
+        )
+        request.session.pop("pre_mfa_user_id", None)
+        request.session.pop("base_username", None)
+        messages.error(request, "Sign-in failed. Please start again.")
+        return redirect("kura:login")
+
     login(request, user, backend="kura.backends.KuraAuthBackend")
     user.last_login = timezone.now()
     user.save(update_fields=["last_login"])
@@ -712,13 +614,54 @@ def mfa_login_callback(request, username):
     return redirect("kura:home")
 
 
+def redirect_to_reauth(request, next_url):
+    """
+    Sends the user to the "confirm your identity" page, then back to next_url.
+    Used by every view that needs a fresh second factor (AUTH-02, ACL-05).
+    """
+    messages.info(request, "Confirm your identity to continue.")
+    return redirect(reverse("kura:mfa_reauth") + "?" + urllib.parse.urlencode({"next": next_url}))
+
+
+@login_required
+def mfa_reauth_view(request):
+    """
+    Asks a signed-in user for a fresh authenticator or recovery code before a
+    sensitive action, then sends them back to the page they came from.
+    Who can use it: Any authenticated user.
+    Security: POST with CSRF; the code is checked by verify_second_factor; the
+    "next" address must be on this site, so it cannot be used as an open redirect.
+    """
+    # Only accept a return address on this site.
+    next_url = request.POST.get("next") or request.GET.get("next") or ""
+    if not url_has_allowed_host_and_scheme(next_url, allowed_hosts={request.get_host()}, require_https=request.is_secure()):
+        next_url = reverse("kura:home")
+
+    form = MFAVerifyForm(request.POST or None)
+    if request.method == "POST" and form.is_valid():
+        method = verify_second_factor(request.user, form.cleaned_data["code"].strip())
+        if method:
+            # Remember when the check passed; has_fresh_second_factor reads this.
+            request.session["mfa_reauth_at"] = timezone.now().timestamp()
+            log_security_event(request, "auth.mfa.reauth_ok", {"method": method})
+            return redirect(next_url)
+        log_security_event(request, "auth.mfa.reauth_failed", {}, level=logging.WARNING)
+        messages.error(request, "Invalid security code. Please try again.")
+
+    return render(request, "kura/accounts/mfa_reauth.html", {"form": form, "next_url": next_url})
+
+
 @login_required
 def passkey_manage_view(request):
     """
     Displays the user's enrolled WebAuthn / FIDO2 passkeys and allows enrolling new ones.
     Who can use it: Any authenticated user.
-    Security: Strictly filters User_Keys by request.user.email.
+    Security: Strictly filters User_Keys by request.user.email. Requires a fresh
+    second factor (AUTH-02), because adding a passkey gives a new way to sign in.
 """
+    if not has_fresh_second_factor(request):
+        return redirect_to_reauth(request, reverse("kura:passkey_manage"))
+
     from mfa.models import User_Keys
 
     keys = User_Keys.objects.filter(username=request.user.email, key_type="FIDO2").order_by("-added_on")
@@ -738,6 +681,11 @@ def passkey_register_complete_view(request):
     """
     from mfa import FIDO2
     from mfa.models import User_Keys
+
+    # AUTH-02: the passkeys page already asked for a fresh second factor;
+    # check again here because this address can be called directly.
+    if not has_fresh_second_factor(request):
+        return JsonResponse({"status": "ERR", "message": "Confirm your identity first."}, status=403)
 
     # Let django-mfa2 verify and save the new key exactly as before.
     response = FIDO2.complete_reg(request)
@@ -766,6 +714,10 @@ def passkey_delete_view(request, key_id):
         return HttpResponseNotAllowed(["POST"])
 
     from mfa.models import User_Keys
+
+    # AUTH-02: removing a sign-in method needs a fresh second factor.
+    if not has_fresh_second_factor(request):
+        return redirect_to_reauth(request, reverse("kura:passkey_manage"))
 
     key = get_object_or_404(User_Keys, id=key_id, username=request.user.email)
     key.delete()
@@ -1174,11 +1126,22 @@ def password_change_view(request):
     if request.method == "POST" and form.is_valid():
         new_password = form.cleaned_data["new_password"]
 
-        # Save new password and update audit timestamps.
-        request.user.set_password(new_password)
-        request.user.must_change_password = False
-        request.user.password_changed_at = timezone.now()
-        request.user.save()
+        # Record the previous password hash and keep only the newest PASSWORD_HISTORY_COUNT rows (AUTH-06).
+        with transaction.atomic():
+            if request.user.password:
+                PasswordHistory.objects.create(user=request.user, password_hash=request.user.password)
+                keep_ids = list(
+                    PasswordHistory.objects.filter(user=request.user)
+                    .order_by("-created_at", "-id")
+                    .values_list("id", flat=True)[: settings.PASSWORD_HISTORY_COUNT]
+                )
+                PasswordHistory.objects.filter(user=request.user).exclude(id__in=keep_ids).delete()
+
+            # Save new password and update audit timestamps.
+            request.user.set_password(new_password)
+            request.user.must_change_password = False
+            request.user.password_changed_at = timezone.now()
+            request.user.save()
 
         # Keep current session logged in after password hash changes.
         update_session_auth_hash(request, request.user)
@@ -1248,30 +1211,17 @@ def create_reset_token(user):
 
 def password_reset_request_view(request):
     """
-    Starts a password reset, either by authenticator/recovery code (default) or by an emailed link.
+    Starts a password reset by emailing a single-use, 30-minute link.
     Who can use it: Public unauthenticated users.
-    Security: Unknown emails, wrong codes and accounts without MFA all get the same
-    generic answer, so the page cannot be used to find out which accounts exist.
-    Both methods end in a single-use, 30-minute token.
+    Security: Unknown and known emails get the same generic answer, so the page
+    cannot be used to find out which accounts exist. Accounts with MFA must also
+    give a second-factor code on the confirm page (AUTH-03).
 """
     form = PasswordResetRequestForm(request.POST or None)
 
     if request.method == "POST" and form.is_valid():
         email = form.cleaned_data["email"].strip().lower()
         user = User.objects.filter(email=email, is_active=True).first()
-
-        # Two-factor method: a correct code goes straight to the new-password page.
-        if form.cleaned_data["method"] == "authenticator":
-            method_used = None
-            if user:
-                method_used = verify_second_factor(user, form.cleaned_data["code"].strip())
-            if not method_used:
-                log_security_event(request, "auth.password.reset_2fa_failed", {}, logging.WARNING)
-                messages.error(request, "Invalid email address or security code.")
-                return render(request, "kura/accounts/password_reset_request.html", {"form": form})
-            raw_token, _ = create_reset_token(user)
-            log_security_event(request, "auth.password.reset_2fa_ok", {"method": method_used})
-            return redirect("kura:password_reset_confirm", token=raw_token)
 
         # At most 2 reset emails per account every 5 minutes, so nobody can flood
         # someone's inbox. Extra requests are ignored without telling the visitor.
@@ -1319,6 +1269,9 @@ def password_reset_confirm_view(request, token):
     Completes password reset using a token from the email.
     Who can use it: Public users with a valid token.
     Security: Validates SHA-256 hash, 30-min window, single-use, and revokes all user sessions.
+    Accounts with MFA must also give a valid authenticator or recovery code, so
+    the emailed link alone cannot take over the account (AUTH-03). A wrong code
+    uses up the link, which stops guessing codes against one link.
 """
     token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
 
@@ -1340,17 +1293,40 @@ def password_reset_confirm_view(request, token):
 
     if request.method == "POST" and form.is_valid():
         new_password = form.cleaned_data["new_password"]
-
-        # Update password on user account.
         user = reset_record.user
-        user.set_password(new_password)
-        user.must_change_password = False
-        user.password_changed_at = timezone.now()
-        user.save()
 
-        # Mark token as consumed.
-        reset_record.used_at = timezone.now()
-        reset_record.save()
+        # Second factor: required for accounts with MFA. A wrong code spends
+        # the link so nobody can keep guessing codes with it.
+        if user.mfa_enabled:
+            method_used = verify_second_factor(user, form.cleaned_data["code"].strip())
+            if not method_used:
+                reset_record.used_at = timezone.now()
+                reset_record.save(update_fields=["used_at"])
+                log_security_event(request, "auth.password.reset_2fa_failed", {}, logging.WARNING)
+                messages.error(request, "Invalid security code. Please request a new reset link.")
+                return redirect("kura:password_reset_request")
+            log_security_event(request, "auth.password.reset_2fa_ok", {"method": method_used})
+
+        # Record the previous password hash and keep only the newest PASSWORD_HISTORY_COUNT rows (AUTH-06).
+        with transaction.atomic():
+            if user.password:
+                PasswordHistory.objects.create(user=user, password_hash=user.password)
+                keep_ids = list(
+                    PasswordHistory.objects.filter(user=user)
+                    .order_by("-created_at", "-id")
+                    .values_list("id", flat=True)[: settings.PASSWORD_HISTORY_COUNT]
+                )
+                PasswordHistory.objects.filter(user=user).exclude(id__in=keep_ids).delete()
+
+            # Update password on user account.
+            user.set_password(new_password)
+            user.must_change_password = False
+            user.password_changed_at = timezone.now()
+            user.save()
+
+            # Mark token as consumed.
+            reset_record.used_at = timezone.now()
+            reset_record.save()
 
         # Revoke all existing sessions for this user.
         sessions_revoked = UserSession.objects.filter(user=user, revoked_at__isnull=True).update(
@@ -1376,7 +1352,8 @@ def password_reset_confirm_view(request, token):
         messages.success(request, "Your password has been reset. Please log in with your new password.")
         return redirect("kura:login")
 
-    return render(request, "kura/accounts/password_reset_confirm.html", {"form": form})
+    context = {"form": form, "needs_code": reset_record.user.mfa_enabled}
+    return render(request, "kura/accounts/password_reset_confirm.html", context)
 
 
 @login_required
@@ -1393,15 +1370,7 @@ def mfa_setup_view(request):
       TOTPDevice.key is only a random placeholder. If Vault is unavailable, setup stops.
     """
     # Check for recent step-up reauthentication (within 300 seconds) if MFA is already active.
-    reauth_at = request.session.get("mfa_reauth_at")
-    is_fresh = False
-    if reauth_at:
-        try:
-            is_fresh = (timezone.now().timestamp() - float(reauth_at)) < 300
-        except (ValueError, TypeError):
-            is_fresh = False
-
-    if request.user.mfa_enabled and not is_fresh:
+    if not has_fresh_second_factor(request):
         step_up_form = MFAVerifyForm(request.POST or None)
         if request.method == "POST" and step_up_form.is_valid():
             code = step_up_form.cleaned_data["code"].strip()
@@ -1535,16 +1504,70 @@ def mfa_setup_complete_view(request):
 @login_required
 def user_sessions_view(request):
     """
-    Redirects the old sessions page to the administrator's session list.
-    Who can use it: Administrators only.
-    Security: Non-admin users cannot view or revoke sessions through the old URL.
-"""
-    # Do not leave the former personal-session endpoint available to other roles.
-    if not has_role(request.user, "Admin"):
-        raise PermissionDenied
+    Shows the logged-in user their active sessions so they can review and end them.
+    Who can use it: Any authenticated user.
+    Security: Queries are strictly scoped to request.user (ACL-02). Never exposes
+    session_token_hash; shows only device, IP address, start time and expiry.
+    """
+    # Only GET is allowed on the list view; revocations use the dedicated POST view.
     if request.method != "GET":
         return HttpResponseNotAllowed(["GET"])
-    return redirect("kura:admin_sessions")
+
+    # Scope active sessions to the logged-in user only (ACL-02).
+    now = timezone.now()
+    sessions = UserSession.objects.filter(
+        user=request.user,
+        revoked_at__isnull=True,
+        expires_at__gt=now,
+    ).order_by("-created_at")
+
+    return render(
+        request,
+        "kura/accounts/user_sessions.html",
+        {
+            "sessions": sessions,
+            "current_session_id": request.session.get("user_session_id", ""),
+        },
+    )
+
+
+@login_required
+def user_session_revoke_view(request, session_id):
+    """
+    Revokes one of the logged-in user's own sessions.
+    Who can use it: Any authenticated user, for their own sessions only.
+    Security: POST only with CSRF protection. Uses get_object_or_404 filtered by
+    user=request.user so another user's session ID returns 404 (IDOR guard, ACL-02).
+    """
+    # Changing session state must use POST with CSRF protection.
+    if request.method != "POST":
+        return HttpResponseNotAllowed(["POST"])
+
+    # IDOR guard: only an unrevoked session belonging to request.user can be loaded.
+    user_session = get_object_or_404(
+        UserSession,
+        id=session_id,
+        user=request.user,
+        revoked_at__isnull=True,
+    )
+
+    # Mark the session revoked and record the self-revocation in the security log.
+    user_session.revoked_at = timezone.now()
+    user_session.save(update_fields=["revoked_at"])
+    log_security_event(
+        request,
+        "auth.session.revoked",
+        {"session_id": str(user_session.id), "by": "self"},
+    )
+
+    # If the user ended their current browser session, log out immediately.
+    if str(user_session.id) == request.session.get("user_session_id", ""):
+        logout(request)
+        messages.success(request, "Your current session has been ended.")
+        return redirect("kura:login")
+
+    messages.success(request, "Session ended.")
+    return redirect("kura:user_sessions")
 
 
 @login_required
@@ -1861,7 +1884,8 @@ def user_deactivate_view(request, user_id):
     """
     Deactivates a user account and immediately revokes all active sessions.
     Who can use it: System administrators.
-    Security: Admin only; POST only; administrators cannot deactivate themselves.
+    Security: Admin only; POST only; fresh second factor (ACL-05); administrators
+    cannot deactivate themselves.
 """
     if request.method != "POST":
         return HttpResponseNotAllowed(["POST"])
@@ -1869,6 +1893,10 @@ def user_deactivate_view(request, user_id):
     # Check administrator permission.
     if not has_role(request.user, "Admin"):
         raise PermissionDenied
+
+    # ACL-05: deactivating an account needs a fresh second factor.
+    if not has_fresh_second_factor(request):
+        return redirect_to_reauth(request, reverse("kura:staff_list"))
 
     # Prevent administrators from deactivating their own account.
     if str(request.user.id) == str(user_id):
@@ -1947,8 +1975,9 @@ def user_roles_view(request, user_id):
     """
     Manages assigned system roles for a user.
     Who can use it: System administrators.
-    Security: Admin only; validates the action and role through a Django form, and
-    enforces strict separation of duty between Admin and grading roles.
+    Security: Admin only; fresh second factor before any change (ACL-05); validates
+    the action and role through a Django form, and enforces strict separation of
+    duty between Admin and grading roles.
 """
     # Check administrator permission.
     if not has_role(request.user, "Admin"):
@@ -1957,6 +1986,10 @@ def user_roles_view(request, user_id):
     target_user = get_object_or_404(User, id=user_id)
 
     if request.method == "POST":
+        # ACL-05: changing someone's roles needs a fresh second factor.
+        if not has_fresh_second_factor(request):
+            return redirect_to_reauth(request, reverse("kura:user_roles", kwargs={"user_id": target_user.id}))
+
         # Validate the action and role ID before touching any role records.
         form = UserRoleChangeForm(request.POST)
         if not form.is_valid():
@@ -5644,7 +5677,8 @@ def course_result_release_view(request, course_id):
     """
     Releases cumulative course results to students.
     Who can use it: Instructors with can_release_grades=True.
-    Security: Requires grade release authorization; marks results as released.
+    Security: Requires grade release authorization and a fresh second factor
+    (ACL-05); marks results as released.
 """
     # Admins and Registrars cannot access instructional content or grades.
     if not can_access_learning_records(request.user):
@@ -5657,6 +5691,11 @@ def course_result_release_view(request, course_id):
 
     if not can_release_grades(request.user, course):
         raise PermissionDenied
+
+    # ACL-05: releasing a whole course's results needs a fresh second factor,
+    # the same as releasing a single grade.
+    if not has_fresh_second_factor(request):
+        return redirect_to_reauth(request, reverse("kura:course_grades", kwargs={"course_id": course.id}))
 
     # Use the same course lock as calculation so the two actions cannot race.
     with transaction.atomic():
