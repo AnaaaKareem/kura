@@ -1,40 +1,45 @@
 {% extends "kura/base.html" %}
 
-{% block title %}Step-up MFA: Release Grade - Kura{% endblock %}
+{% block title %}Release grade - Kura{% endblock %}
+
+{% block breadcrumbs %}
+<ol class="flex items-center gap-1.5 text-sm">
+    <li><a href="{% url 'kura:home' %}" class="k-muted hover:text-primary">Dashboard</a></li>
+    <li aria-hidden="true" class="k-muted">/</li>
+    <li><a href="{% url 'kura:course_list' %}" class="k-muted hover:text-primary">Courses</a></li>
+    <li aria-hidden="true" class="k-muted">/</li>
+    <li><a href="{% url 'kura:course_grades' grade.assessment.section.module.course.id %}" class="k-muted hover:text-primary">Gradebook</a></li>
+    <li aria-hidden="true" class="k-muted">/</li>
+    <li aria-current="page" class="font-medium text-base-content">Release grade</li>
+</ol>
+{% endblock %}
+
+{% block form_errors %}{% endblock %}
 
 {% block content %}
-<div class="max-w-md mx-auto space-y-6">
-    <div class="card bg-base-100 border-2 border-primary/30">
-        <div class="card-body gap-4 p-4 sm:p-6">
-            <div class="flex items-center gap-2">
-                <span class="badge badge-warning badge-sm">Step-up Authentication</span>
+<div class="max-w-md mx-auto my-6">
+    <div class="k-card p-6 sm:p-8 space-y-6">
+        <header class="space-y-2 text-center">
+            <span class="badge badge-primary badge-outline badge-sm font-medium">Extra check</span>
+            <h1 class="text-2xl font-bold">Release grade</h1>
+            <p class="text-sm k-muted">
+                Releasing score for <strong class="text-base-content">{% if grade.student.first_name or grade.student.last_name %}{{ grade.student.first_name }} {{ grade.student.last_name }}{% else %}{{ grade.student.email }}{% endif %}</strong> (<span class="k-num font-semibold">{{ grade.score }} / {{ grade.assessment.max_score }}</span>).
+            </p>
+            <p class="text-xs k-muted">
+                Enter a code from your authenticator app or a recovery code to publish this grade.
+            </p>
+        </header>
+
+        <form method="post" class="space-y-4">{# The csrf_token is the first line inside this form; Semgrep only looks a few lines ahead. nosemgrep: python.django.security.django-no-csrf-token.django-no-csrf-token #}
+            {% csrf_token %}
+            {% include "kura/_form_errors.html" %}
+            {% include "kura/_field.html" with field=form.otp_token %}
+
+            <div class="pt-4 border-t border-base-300 flex flex-col-reverse sm:flex-row sm:justify-end gap-2">
+                <a href="{% url 'kura:course_grades' grade.assessment.section.module.course.id %}" class="btn btn-ghost">Cancel</a>
+                <button type="submit" class="btn btn-primary">Release grade</button>
             </div>
-            <h1 class="card-title text-xl font-bold mt-2">Authorize Grade Release</h1>
-            <p class="text-xs text-base-content/70">
-                You are authorizing the irreversible release of a finalized grade for <strong>{{ grade.student.get_full_name|default:grade.student.email }}</strong> (Score: <strong>{{ grade.score }}</strong>).
-            </p>
-            <p class="text-xs text-base-content/60 mt-1">
-                Security policy mandates re-authenticating with your Multi-Factor Authentication (MFA) device before releasing grades.
-            </p>
-
-            <form method="post" class="mt-4 space-y-4">{# The csrf_token is the first line inside this form; Semgrep only looks a few lines ahead. nosemgrep: python.django.security.django-no-csrf-token.django-no-csrf-token #}
-                {% csrf_token %}
-
-                <div class="form-control">
-                    <label for="id_otp_token" class="label"><span class="label-text font-medium text-xs">Enter 6-Digit MFA Security Code</span></label>
-                    {{ form.otp_token }}
-                    {% if form.otp_token.errors %}
-                    <label class="label"><span class="label-text-alt text-error">{{ form.otp_token.errors.0 }}</span></label>
-                    {% endif %}
-                </div>
-
-                <div class="card-actions justify-end mt-4">
-                    <a href="{% url 'kura:course_grades' grade.assessment.section.module.course.id %}" class="btn btn-ghost btn-sm">Cancel</a>
-                    <button type="submit" class="btn btn-success btn-sm">Verify & Release Grade</button>
-                </div>
-            </form>
-        </div>
+        </form>
     </div>
 </div>
 {% endblock %}
-

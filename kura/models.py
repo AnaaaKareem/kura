@@ -446,6 +446,28 @@ class Department(models.Model):
         return f"{self.code} - {self.name}"
 
 
+class Building(models.Model):
+    """A building that contains staff offices."""
+
+    name = models.CharField(max_length=80, unique=True)
+
+    def __str__(self):
+        return self.name
+
+
+class Room(models.Model):
+    """An office room in a building."""
+
+    building = models.ForeignKey(Building, on_delete=models.PROTECT, related_name="rooms")
+    name = models.CharField(max_length=80)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["building", "name"], name="unique_building_room")]
+
+    def __str__(self):
+        return f"{self.building.name}, {self.name}"
+
+
 class Role(models.Model):
     """
     System roles with distinct permissions across the platform.
@@ -1387,6 +1409,8 @@ class Grade(models.Model):
         settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="graded_grades"
     )
     score = models.DecimalField(max_digits=6, decimal_places=2, validators=[MinValueValidator(0)])
+    # Written comments from the marker. Students see them only once the grade is released.
+    feedback = models.TextField(blank=True, default="")
     status = models.CharField(max_length=20, choices=GradeStatus.choices, default=GradeStatus.DRAFT)
     graded_at = models.DateTimeField(auto_now_add=True)
     finalized_by = models.ForeignKey(
@@ -1578,3 +1602,16 @@ class CourseResult(models.Model):
         Formats this model's identifying fields for readable display.
         """
         return f"{self.student} in {self.course}: {self.final_score} ({self.status})"
+
+
+class PasswordHistory(models.Model):
+    """Previous password hashes, used to block reuse of the last 5 passwords (AUTH-06)."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="password_history")
+    password_hash = models.CharField(max_length=255)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "password_history"
+        ordering = ["-created_at"]

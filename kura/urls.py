@@ -4,6 +4,7 @@ from . import views
 app_name = "kura"
 
 urlpatterns = [
+    path("admin/staff/settings/", views.staff_settings_view, name="staff_settings"),
     # Dashboard home page
     path("", views.home_view, name="home"),
     # Authentication routes
@@ -16,13 +17,16 @@ urlpatterns = [
     path("password/reset/<str:token>/", views.password_reset_confirm_view, name="password_reset_confirm"),
     # Multi-factor authentication routes
     path("mfa/setup/", views.mfa_setup_view, name="mfa_setup"),
+    path("mfa/confirm/", views.mfa_reauth_view, name="mfa_reauth"),
     path("mfa/complete/", views.mfa_setup_complete_view, name="mfa_setup_complete"),
     # Passkey (WebAuthn / FIDO2) management routes
     path("passkeys/", views.passkey_manage_view, name="passkey_manage"),
     path("passkeys/<int:key_id>/delete/", views.passkey_delete_view, name="passkey_delete"),
     # User sessions management
     path("account/sessions/", views.user_sessions_view, name="user_sessions"),
+    path("account/sessions/<uuid:session_id>/revoke/", views.user_session_revoke_view, name="user_session_revoke"),
     path("admin/sessions/", views.admin_sessions_view, name="admin_sessions"),
+    path("admin/security-policy/", views.security_policy_view, name="security_policy"),
     path("admin/quarantine/", views.quarantine_list_view, name="quarantine_list"),
     path(
         "admin/quarantine/<uuid:quarantined_file_id>/delete/",
@@ -33,6 +37,7 @@ urlpatterns = [
     # Admin management routes
     path("admin/staff/", views.staff_list_view, name="staff_list"),
     path("admin/staff/new/", views.staff_create_view, name="staff_create"),
+    path("admin/users/", views.admin_users_view, name="admin_users"),
     path("admin/users/<uuid:user_id>/deactivate/", views.user_deactivate_view, name="user_deactivate"),
     path("admin/users/<uuid:user_id>/lock/", views.user_lock_toggle_view, name="user_lock_toggle"),
     path("admin/users/<uuid:user_id>/roles/", views.user_roles_view, name="user_roles"),
@@ -124,9 +129,15 @@ urlpatterns = [
         views.assessment_attempt_file_upload_view,
         name="assessment_attempt_file_upload",
     ),
+    path(
+        "attempts/<uuid:attempt_id>/files/<uuid:file_id>/delete/",
+        views.assessment_attempt_file_delete_view,
+        name="assessment_attempt_file_delete",
+    ),
     path("attempts/<uuid:attempt_id>/submit/", views.assessment_submit_view, name="assessment_submit"),
     # Grades, appeals, results and transcripts routes
     path("courses/<uuid:course_id>/grades/", views.course_grades_view, name="course_grades"),
+    path("courses/<uuid:course_id>/grades/scheme/", views.course_grade_scheme_view, name="course_grade_scheme"),
     path("attempts/<uuid:attempt_id>/grade/", views.grade_entry_view, name="grade_entry"),
     path("grades/<uuid:grade_id>/finalize/", views.grade_finalize_view, name="grade_finalize"),
     path("grades/<uuid:grade_id>/release/", views.grade_release_view, name="grade_release"),

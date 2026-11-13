@@ -1,8 +1,12 @@
 from django import forms
+from django.conf import settings
+from django.contrib.auth import authenticate
+from django.contrib.auth.hashers import check_password
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
 from .models import (
     AcademicLevel,
+    Assessment,
     AssessmentDeliveryMode,
     AppealStatus,
     AttendanceStatus,
@@ -10,14 +14,31 @@ from .models import (
     Course,
     DayOfWeek,
     Department,
+    Building,
+    Room,
     GradeComponentType,
+    GradeStatus,
     EnrollmentStatus,
+    PasswordHistory,
+    Role,
     SectionType,
     SemesterType,
     SessionType,
     User,
     validate_cidr,
 )
+
+
+def password_was_used_recently(user, raw_password):
+    """Return True if raw_password matches the current password or recent history (AUTH-06)."""
+    if user.check_password(raw_password):
+        return True
+    history_limit = getattr(settings, "PASSWORD_HISTORY_COUNT", 5)
+    recent_hashes = PasswordHistory.objects.filter(user=user).order_by("-created_at", "-id")[:history_limit]
+    for entry in recent_hashes:
+        if check_password(raw_password, entry.password_hash):
+            return True
+    return False
 
 
 class AdminCourseFilterForm(forms.Form):
@@ -45,6 +66,28 @@ class AdminStaffFilterForm(forms.Form):
         ],
     )
     department = forms.ModelChoiceField(queryset=Department.objects.all(), required=False)
+    status = forms.ChoiceField(
+        required=False,
+        choices=[("", "All statuses"), ("active", "Active"), ("locked", "Locked"), ("deactivated", "Deactivated")],
+    )
+
+
+class AdminUserFilterForm(forms.Form):
+    """Validate administrator all-account directory filters (no grade data)."""
+
+    q = forms.CharField(required=False, max_length=150, label="Name or email")
+    role = forms.ChoiceField(
+        required=False,
+        choices=[
+            ("", "All roles"),
+            ("Admin", "Admin"),
+            ("Registrar", "Registrar"),
+            ("Department head", "Department head"),
+            ("Instructor", "Instructor"),
+            ("Teaching assistant", "Teaching assistant"),
+            ("Student", "Student"),
+        ],
+    )
     status = forms.ChoiceField(
         required=False,
         choices=[("", "All statuses"), ("active", "Active"), ("locked", "Locked"), ("deactivated", "Deactivated")],
@@ -87,6 +130,16 @@ class AdminSessionRevokeForm(forms.Form):
     action = forms.ChoiceField(choices=[("one", "One session"), ("all", "All sessions")])
     session_id = forms.UUIDField(required=False)
     user_id = forms.UUIDField(required=False)
+
+
+class UserRoleChangeForm(forms.Form):
+    """Validate an administrator's request to assign or remove a system role."""
+
+    # Only these two actions are allowed; an unknown action is rejected by the form.
+    action = forms.ChoiceField(choices=[("assign", "Assign"), ("remove", "Remove")])
+
+    # ModelChoiceField rejects a non-existent or non-numeric role ID before any query change.
+    role_id = forms.ModelChoiceField(queryset=Role.objects.all())
 
 
 class LoginForm(forms.Form):
@@ -158,20 +211,32 @@ class PasswordChangeForm(forms.Form):
         ),
     )
 
-    def __init__(self, user, *args, **kwargs):
+    def __init__(self, user, *args, request=None, **kwargs):
         """
         Connects this password-change form to the account being updated.
+        The request is optional so direct form use still works; when present,
+        django-axes can count a wrong current password.
         """
         self.user = user
+        self.request = request
         super().__init__(*args, **kwargs)
 
     def clean_old_password(self):
         """
         Checks that the submitted current password matches this user's password.
         """
-        # Verify that the old password matches the user's current password.
+        # Verify the old password through authenticate() so django-axes records a
+        # wrong current password and locks the account after AXES_FAILURE_LIMIT
+        # attempts, instead of allowing unlimited guessing (AUTH-07).
         old_password = self.cleaned_data.get("old_password")
-        if not self.user.check_password(old_password):
+        if self.request is not None:
+            authenticated_user = authenticate(
+                self.request, username=self.user.email, password=old_password
+            )
+            password_matches = authenticated_user is not None
+        else:
+            password_matches = self.user.check_password(old_password)
+        if not password_matches:
             raise forms.ValidationError("Current password is not correct.")
         return old_password
 
@@ -187,6 +252,10 @@ class PasswordChangeForm(forms.Form):
         if new_password and confirm_password and new_password != confirm_password:
             self.add_error("confirm_password", "The two password fields did not match.")
 
+        # Refuse reusing the current password or any recent password in history (AUTH-06).
+        if new_password and password_was_used_recently(self.user, new_password):
+            self.add_error("new_password", "Choose a password you have not used recently.")
+
         # Run configured Django password validators on the new password.
         if new_password:
             try:
@@ -199,7 +268,8 @@ class PasswordChangeForm(forms.Form):
 
 class PasswordResetRequestForm(forms.Form):
     """
-    Form to request a password reset email link.
+    Form to start a password reset. Kura always emails a reset link (AUTH-03);
+    users with MFA must also enter a second-factor code after opening it.
     """
 
     # Email address associated with the account.
@@ -219,6 +289,22 @@ class PasswordResetConfirmForm(forms.Form):
     """
     Form to set a new password after opening a valid reset link.
     """
+
+    # Second-factor code. The view requires it when the account has MFA, so a
+    # stolen inbox alone is not enough to take over the account (AUTH-03).
+    code = forms.CharField(
+        label="Authenticator or recovery code",
+        required=False,
+        max_length=20,
+        widget=forms.TextInput(
+            attrs={
+                "class": "input input-bordered w-full font-mono",
+                "placeholder": "123456",
+                "autocomplete": "one-time-code",
+                "inputmode": "numeric",
+            }
+        ),
+    )
 
     # New password meeting security requirements.
     new_password = forms.CharField(
@@ -261,6 +347,10 @@ class PasswordResetConfirmForm(forms.Form):
         if new_password and confirm_password and new_password != confirm_password:
             self.add_error("confirm_password", "The two password fields did not match.")
 
+        # Refuse reusing the current password or any recent password in history (AUTH-06).
+        if new_password and password_was_used_recently(self.user, new_password):
+            self.add_error("new_password", "Choose a password you have not used recently.")
+
         # Run validators against password rules.
         if new_password:
             validate_password(new_password, self.user)
@@ -282,10 +372,35 @@ class MFAVerifyForm(forms.Form):
                 "class": "input input-bordered w-full text-center tracking-widest text-lg font-mono",
                 "placeholder": "123456",
                 "autocomplete": "one-time-code",
+                "inputmode": "numeric",
                 "autofocus": "autofocus",
             }
         ),
     )
+
+
+class DepartmentForm(forms.ModelForm):
+    """Validate the department code and name."""
+
+    class Meta:
+        model = Department
+        fields = ["code", "name"]
+
+
+class BuildingForm(forms.ModelForm):
+    """Validate a building name."""
+
+    class Meta:
+        model = Building
+        fields = ["name"]
+
+
+class RoomForm(forms.ModelForm):
+    """Validate a room and its building."""
+
+    class Meta:
+        model = Room
+        fields = ["building", "name"]
 
 
 class StaffCreateForm(forms.Form):
@@ -325,30 +440,34 @@ class StaffCreateForm(forms.Form):
         widget=forms.Select(attrs={"class": "select select-bordered w-full", "autocomplete": "off"}),
     )
 
-    staff_title = forms.CharField(
+    staff_title = forms.ChoiceField(
         label="Staff title",
-        max_length=100,
-        widget=forms.TextInput(
-            attrs={
-                "class": "input input-bordered w-full",
-                "placeholder": "e.g. Associate Professor",
-                "autocomplete": "organization-title",
-            }
-        ),
+        choices=[("", "Select a title")] + [(name, name) for name in
+                 ["Admin", "Registrar", "Department head", "Instructor", "Teaching assistant"]],
+        widget=forms.Select(attrs={"class": "select select-bordered w-full"}),
     )
 
-    office_location = forms.CharField(
-        label="Office location",
-        max_length=100,
-        required=False,
-        widget=forms.TextInput(
-            attrs={
-                "class": "input input-bordered w-full",
-                "placeholder": "e.g. Building B, Room 204",
-                "autocomplete": "off",
-            }
-        ),
-    )
+    building = forms.ModelChoiceField(queryset=Building.objects.order_by("name"), required=False,
+                                      widget=forms.Select(attrs={"class": "select select-bordered w-full", "data-office-building": ""}))
+    room = forms.ModelChoiceField(queryset=Room.objects.none(), required=False,
+                                  widget=forms.Select(attrs={"class": "select select-bordered w-full", "data-office-room": ""}))
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # A room is valid only when it belongs to the selected building.
+        building_id = self.data.get("building")
+        if building_id and str(building_id).isdigit():
+            self.fields["room"].queryset = Room.objects.filter(building_id=building_id).order_by("name")
+
+    def clean(self):
+        cleaned = super().clean()
+        if cleaned.get("building") and not cleaned.get("room"):
+            self.add_error("room", "Select a room in this building.")
+        if cleaned.get("room") and not cleaned.get("building"):
+            self.add_error("building", "Select a building.")
+        if cleaned.get("room") and len(str(cleaned["room"])) > 100:
+            self.add_error("room", "The building and room names together must fit within 100 characters.")
+        return cleaned
 
     def clean_email(self):
         """
@@ -532,6 +651,7 @@ class CourseCreateForm(forms.Form):
     description = forms.CharField(
         label="Description",
         required=False,
+        max_length=5000,
         widget=forms.Textarea(
             attrs={
                 "class": "textarea textarea-bordered w-full",
@@ -637,6 +757,7 @@ class ModuleForm(forms.Form):
     description = forms.CharField(
         label="Description",
         required=False,
+        max_length=5000,
         widget=forms.Textarea(
             attrs={
                 "class": "textarea textarea-bordered w-full",
@@ -707,6 +828,7 @@ class SectionItemForm(forms.Form):
     content_body = forms.CharField(
         label="Content Body (Markdown)",
         required=False,
+        max_length=50000,
         widget=forms.Textarea(
             attrs={
                 "class": "textarea textarea-bordered w-full font-mono text-sm",
@@ -756,7 +878,7 @@ class MarkdownPreviewForm(forms.Form):
     """Validate the Markdown text submitted for an authorized preview."""
 
     # Empty text is valid so staff can preview while writing.
-    content_body = forms.CharField(required=False, widget=forms.Textarea)
+    content_body = forms.CharField(required=False, max_length=50000, widget=forms.Textarea)
 
 
 class ScheduleForm(forms.Form):
@@ -891,6 +1013,7 @@ class ManualAttendanceForm(forms.Form):
 
     override_reason = forms.CharField(
         label="Justification Reason (Required)",
+        max_length=5000,
         widget=forms.Textarea(
             attrs={
                 "class": "textarea textarea-bordered w-full",
@@ -927,6 +1050,7 @@ class AssessmentCreateForm(forms.Form):
     description = forms.CharField(
         label="Briefing & Instructions",
         required=False,
+        max_length=5000,
         widget=forms.Textarea(attrs={"class": "textarea textarea-bordered w-full", "rows": 3}),
     )
 
@@ -984,6 +1108,7 @@ class AssessmentCreateForm(forms.Form):
     lab_cidr_allowed = forms.CharField(
         label="Required Lab CIDR Subnet (Optional)",
         required=False,
+        max_length=43,
         validators=[validate_cidr],
         widget=forms.TextInput(attrs={"class": "input input-bordered w-full", "placeholder": "e.g. 10.20.0.0/24"}),
     )
@@ -1149,6 +1274,7 @@ class AssessmentAttemptStartForm(forms.Form):
             attrs={
                 "class": "input input-bordered w-full font-mono text-center tracking-wider text-lg uppercase",
                 "placeholder": "Enter whiteboard code",
+                "autocomplete": "off",
                 "autofocus": "autofocus",
             }
         ),
@@ -1246,6 +1372,7 @@ class GradeEntryForm(forms.Form):
     feedback = forms.CharField(
         label="Evaluation Feedback",
         required=False,
+        max_length=5000,
         widget=forms.Textarea(
             attrs={
                 "class": "textarea textarea-bordered w-full",
@@ -1268,6 +1395,8 @@ class GradeReleaseForm(forms.Form):
             attrs={
                 "class": "input input-bordered w-full font-mono text-center tracking-widest text-lg",
                 "placeholder": "123456",
+                "autocomplete": "one-time-code",
+                "inputmode": "numeric",
                 "autofocus": "autofocus",
             }
         ),
@@ -1281,6 +1410,7 @@ class GradeAppealForm(forms.Form):
 
     reason = forms.CharField(
         label="Detailed Appeal Rationale",
+        max_length=5000,
         widget=forms.Textarea(
             attrs={
                 "class": "textarea textarea-bordered w-full",
@@ -1307,6 +1437,7 @@ class GradeAppealReviewForm(forms.Form):
 
     response = forms.CharField(
         label="Written Decision & Notes",
+        max_length=5000,
         widget=forms.Textarea(
             attrs={
                 "class": "textarea textarea-bordered w-full",
@@ -1332,6 +1463,7 @@ class GradeChangeRequestForm(forms.Form):
 
     reason = forms.CharField(
         label="Justification for Post-Release Change",
+        max_length=5000,
         widget=forms.Textarea(
             attrs={
                 "class": "textarea textarea-bordered w-full",
@@ -1359,6 +1491,7 @@ class GradeChangeRequestReviewForm(forms.Form):
     review_note = forms.CharField(
         label="Head of Department Review Note (Optional)",
         required=False,
+        max_length=5000,
         widget=forms.Textarea(
             attrs={
                 "class": "textarea textarea-bordered w-full",
@@ -1371,20 +1504,239 @@ class GradeChangeRequestReviewForm(forms.Form):
 
 class CourseGradeSchemeForm(forms.Form):
     """
-    Form to configure component weight percentage in a course grading scheme.
+    Sets the weight of every grade component (coursework, quiz, exam,
+    assignment, lab) for one course. The weights must add up to 100, because
+    the final course result is the weighted average of the components.
     """
 
-    component_type = forms.ChoiceField(
-        label="Component Type",
-        choices=GradeComponentType.choices,
-        widget=forms.Select(attrs={"class": "select select-bordered w-full"}),
+    def __init__(self, *args, **kwargs):
+        """
+        Adds one percentage field per grade component, named weight_<component>.
+        """
+        super().__init__(*args, **kwargs)
+        for component, label in GradeComponentType.choices:
+            self.fields[f"weight_{component}"] = forms.DecimalField(
+                label=f"{label} (%)",
+                required=False,
+                max_digits=5,
+                decimal_places=2,
+                min_value=0,
+                max_value=100,
+                widget=forms.NumberInput(attrs={"class": "input input-bordered w-full", "step": "0.5"}),
+            )
+
+    def clean(self):
+        """
+        Treats an empty field as 0 and checks that the weights total exactly 100.
+        """
+        cleaned_data = super().clean()
+        total = 0
+        for component, _ in GradeComponentType.choices:
+            field_name = f"weight_{component}"
+            if cleaned_data.get(field_name) is None:
+                cleaned_data[field_name] = 0
+            total += cleaned_data[field_name]
+        if total != 100:
+            raise forms.ValidationError(f"The weights must add up to 100%. They currently add up to {total}%.")
+        return cleaned_data
+
+
+class ScheduleFilterForm(forms.Form):
+    """Validate course, day, and format filters on the timetable page."""
+
+    course = forms.ModelChoiceField(queryset=Course.objects.none(), required=False, empty_label="All courses")
+    day = forms.ChoiceField(choices=[("", "All days")] + list(DayOfWeek.choices), required=False)
+    session_type = forms.ChoiceField(choices=[("", "All formats")] + list(SessionType.choices), required=False, label="Format")
+
+    def __init__(self, *args, courses=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        # Restrict the course dropdown to the courses this user can already see.
+        if courses is not None:
+            self.fields["course"].queryset = courses
+
+
+class AttendanceHistoryFilterForm(forms.Form):
+    """Validate staff filters on the attendance history list."""
+
+    q = forms.CharField(required=False, max_length=150, label="Student")
+    course = forms.ModelChoiceField(queryset=Course.objects.none(), required=False, empty_label="All courses")
+    status = forms.ChoiceField(choices=[("", "All statuses")] + list(AttendanceStatus.choices), required=False)
+    date_from = forms.DateField(
+        required=False,
+        label="From date",
+        widget=forms.DateInput(attrs={"class": "input input-bordered w-full", "type": "date"}),
+    )
+    date_to = forms.DateField(
+        required=False,
+        label="To date",
+        widget=forms.DateInput(attrs={"class": "input input-bordered w-full", "type": "date"}),
     )
 
-    weight_percentage = forms.DecimalField(
-        label="Weight Percentage (%)",
-        max_digits=5,
-        decimal_places=2,
-        min_value=0,
-        max_value=100,
-        widget=forms.NumberInput(attrs={"class": "input input-bordered w-full", "step": "0.5"}),
-    )
+    def __init__(self, *args, courses=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        # Limit course options to courses assigned to the staff member.
+        if courses is not None:
+            self.fields["course"].queryset = courses
+
+
+class CourseGradesFilterForm(forms.Form):
+    """Validate assessment, status, and student filters on the course gradebook."""
+
+    q = forms.CharField(required=False, max_length=150, label="Student")
+    assessment = forms.ModelChoiceField(queryset=Assessment.objects.none(), required=False, empty_label="All assessments")
+    status = forms.ChoiceField(choices=[("", "All statuses")] + list(GradeStatus.choices), required=False)
+
+    def __init__(self, *args, assessments=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        # Limit assessment choices to assessments belonging to this course.
+        if assessments is not None:
+            self.fields["assessment"].queryset = assessments
+
+
+# ==========================================
+# Pure-Python JSONB Schema Validators
+# ==========================================
+
+
+def _is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def validate_assessment_settings_json(doc):
+    """Validates Assessments.settings_json against the specification schema."""
+    if not isinstance(doc, dict):
+        raise ValidationError("Assessment settings must be a JSON object.")
+    allowed_keys = {"shuffle_questions", "shuffle_options", "allow_backtracking", "autosave_interval_seconds"}
+    unknown = set(doc.keys()) - allowed_keys
+    if unknown:
+        raise ValidationError(f"Unsupported assessment setting keys: {', '.join(sorted(unknown))}.")
+    for bool_key in ("shuffle_questions", "shuffle_options", "allow_backtracking"):
+        if bool_key in doc and not isinstance(doc[bool_key], bool):
+            raise ValidationError(f"Setting '{bool_key}' must be a boolean.")
+    if "autosave_interval_seconds" in doc:
+        interval = doc["autosave_interval_seconds"]
+        if isinstance(interval, bool) or not isinstance(interval, int) or interval < 5 or interval > 300:
+            raise ValidationError("Setting 'autosave_interval_seconds' must be an integer between 5 and 300.")
+    return doc
+
+
+def validate_assessment_questions_json(questions):
+    """Validates Assessments.questions_json against the specification schema (no answer keys)."""
+    if not isinstance(questions, list):
+        raise ValidationError("Assessment questions must be a JSON array.")
+    seen_ids = set()
+    for item in questions:
+        if not isinstance(item, dict):
+            raise ValidationError("Each question must be a JSON object.")
+        q_id = item.get("question_id")
+        q_type = item.get("type")
+        prompt = item.get("prompt")
+        points = item.get("points")
+        if not isinstance(q_id, str) or not q_id or q_id in seen_ids:
+            raise ValidationError("Each question must have a unique non-empty question_id.")
+        seen_ids.add(q_id)
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValidationError("Each question must include a text prompt.")
+        if not _is_number(points) or points <= 0:
+            raise ValidationError("Each question must have positive numeric points.")
+        if q_type == "multiple_choice":
+            options = item.get("options")
+            if not isinstance(options, list) or len(options) < 2:
+                raise ValidationError("Multiple-choice questions require at least two options.")
+            for opt in options:
+                if not isinstance(opt, dict) or not isinstance(opt.get("option_id"), str) or not isinstance(opt.get("text"), str):
+                    raise ValidationError("Each option must contain string option_id and text.")
+            if "correct_option_ids" in item:
+                raise ValidationError("Question definitions must not contain answer keys.")
+        elif q_type == "matching":
+            pairs = item.get("left_prompts")
+            matches = item.get("available_matches")
+            if not isinstance(pairs, list) or not pairs or not isinstance(matches, list) or not matches:
+                raise ValidationError("Matching questions require left_prompts and available_matches.")
+            for pair in pairs:
+                if not isinstance(pair, dict) or not isinstance(pair.get("pair_id"), str) or not isinstance(pair.get("text"), str):
+                    raise ValidationError("Each matching prompt must contain string pair_id and text.")
+            if "correct_pairs" in item:
+                raise ValidationError("Question definitions must not contain answer keys.")
+        elif q_type in ("long_text", "essay"):
+            max_words = item.get("max_words")
+            if max_words is not None and (isinstance(max_words, bool) or not isinstance(max_words, int) or max_words < 1):
+                raise ValidationError("Long-text question max_words must be a positive integer.")
+            if "tutor_rubric" in item:
+                raise ValidationError("Question definitions must not contain grading rubrics.")
+        else:
+            raise ValidationError(f"Unsupported question type: {q_type}.")
+    return questions
+
+
+def validate_answer_key_json(answer_key_dict):
+    """Validates ExamAnswerKey.answer_key_json before encryption/storage."""
+    if not isinstance(answer_key_dict, dict):
+        raise ValidationError("Answer key must be a JSON object.")
+    for q_id, entry in answer_key_dict.items():
+        if not isinstance(q_id, str) or not q_id or not isinstance(entry, dict):
+            raise ValidationError("Each answer key entry must be keyed by question_id and map to an object.")
+        if "correct_option_ids" in entry:
+            if not isinstance(entry["correct_option_ids"], list) or not all(isinstance(x, str) for x in entry["correct_option_ids"]):
+                raise ValidationError("correct_option_ids must be a list of option ID strings.")
+            if "explanation" in entry and not isinstance(entry["explanation"], str):
+                raise ValidationError("Answer key explanation must be a string.")
+        elif "correct_pairs" in entry:
+            pairs = entry["correct_pairs"]
+            if not isinstance(pairs, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in pairs.items()):
+                raise ValidationError("correct_pairs must map pair_id strings to answer strings.")
+        elif "tutor_rubric" in entry:
+            rubric = entry["tutor_rubric"]
+            if not isinstance(rubric, dict):
+                raise ValidationError("tutor_rubric must be an object.")
+            criteria = rubric.get("criteria", [])
+            if not isinstance(criteria, list) or not all(isinstance(c, dict) for c in criteria):
+                raise ValidationError("tutor_rubric.criteria must be a list of objects.")
+        else:
+            raise ValidationError("Answer key entry must specify correct_option_ids, correct_pairs, or tutor_rubric.")
+    return answer_key_dict
+
+
+def validate_attempt_answers_json(answers):
+    """Validates AssessmentAttempt.answers_json against the specification schema."""
+    if not isinstance(answers, list):
+        raise ValidationError("Attempt answers must be a JSON array.")
+    for item in answers:
+        if not isinstance(item, dict):
+            raise ValidationError("Each answer entry must be a JSON object.")
+        q_id = item.get("question_id")
+        q_type = item.get("type")
+        if not isinstance(q_id, str) or not q_id:
+            raise ValidationError("Each answer entry must include question_id.")
+        if q_type == "multiple_choice":
+            selected = item.get("selected_option_ids", [])
+            if not isinstance(selected, list) or not all(isinstance(x, str) for x in selected):
+                raise ValidationError("selected_option_ids must be a list of strings.")
+        elif q_type == "matching":
+            matches = item.get("submitted_matches", [])
+            if not isinstance(matches, list) or not all(
+                isinstance(m, dict) and isinstance(m.get("pair_id"), str) and isinstance(m.get("selected_match"), str)
+                for m in matches
+            ):
+                raise ValidationError("submitted_matches must contain pair_id and selected_match strings.")
+        elif q_type in ("long_text", "essay"):
+            if "response_text" in item and not isinstance(item["response_text"], str):
+                raise ValidationError("response_text must be a string.")
+        else:
+            raise ValidationError(f"Unsupported answer type: {q_type}.")
+    return answers
+
+
+def validate_summary_score_json(summary):
+    """Validates AssessmentAttempt.summary_score_json before saving."""
+    if summary is None:
+        return None
+    if not isinstance(summary, dict):
+        raise ValidationError("Summary score must be a JSON object.")
+    required_nums = ("auto_graded_points", "manual_graded_points", "total_score", "max_possible_points")
+    for key in required_nums:
+        if key not in summary or not _is_number(summary[key]) or summary[key] < 0:
+            raise ValidationError(f"Summary score '{key}' must be a non-negative number.")
+    if not isinstance(summary.get("is_fully_graded"), bool):
+        raise ValidationError("Summary score 'is_fully_graded' must be a boolean.")
+    return summary

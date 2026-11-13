@@ -1,0 +1,26 @@
+/* Printing rules for the recovery code sheet and academic transcript on A4 paper. */
+@page { size: A4; margin: 18mm; }
+@media print {
+    body { background: #fff !important; color: #000 !important; }
+    body * { visibility: hidden; }
+    .recovery-sheet, .recovery-sheet * { visibility: visible; }
+    .recovery-sheet { display: block !important; position: absolute; top: 0; left: 0; width: 100%; }
+    .recovery-sheet .sheet-logo { display: flex; align-items: center; gap: 12px; border-bottom: 2px solid #000; padding-bottom: 12px; margin-bottom: 20px; }
+    .recovery-sheet .sheet-mark { width: 44px; height: 44px; border: 2px solid #000; border-radius: 10px; display: grid; place-items: center; }
+    .recovery-sheet .sheet-name { font-size: 28px; font-weight: 700; letter-spacing: 0.04em; }
+    .recovery-sheet h2 { font-size: 20px; margin: 0 0 6px; }
+    .recovery-sheet p { font-size: 13px; margin: 0 0 14px; }
+    .recovery-sheet .sheet-codes { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 24px; margin: 18px 0; }
+    .recovery-sheet .sheet-code { font-family: monospace; font-size: 18px; letter-spacing: 0.12em; border: 1px solid #000; border-radius: 6px; padding: 10px; text-align: center; }
+    .recovery-sheet .sheet-note { font-size: 12px; border-top: 1px solid #000; padding-top: 10px; }
+
+    /* Transcript print layout: reveal only the transcript block and format its table for paper. */
+    .transcript-sheet, .transcript-sheet * { visibility: visible; }
+    .transcript-sheet { display: block !important; position: absolute; top: 0; left: 0; width: 100%; color: #000 !important; }
+    .transcript-sheet .no-print, .transcript-sheet .no-print * { visibility: hidden !important; display: none !important; }
+    .transcript-sheet .k-card { border: 1px solid #000 !important; background: #fff !important; }
+    .transcript-sheet .k-eyebrow, .transcript-sheet .k-muted { color: #333 !important; }
+    .transcript-sheet .k-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    .transcript-sheet .k-table th, .transcript-sheet .k-table td { border-bottom: 1px solid #ccc; padding: 8px; color: #000 !important; }
+    .transcript-sheet .k-table thead tr { background: #f3f3f3 !important; position: static; }
+}

@@ -3,6 +3,7 @@ import logging
 from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth import get_user_model, logout
+from django.http import HttpResponse
 from django.shortcuts import redirect
 from django.urls import reverse
 from django.utils.crypto import constant_time_compare
@@ -40,6 +41,9 @@ class SessionValidationMiddleware:
 
         # Log out deactivated accounts immediately.
         if account_user and not account_user.is_active:
+            if not request.user.is_authenticated:
+                request.user = account_user
+            log_security_event(request, "session.invalid", {"reason": "deactivated"}, level=logging.WARNING)
             logout(request)
             messages.error(request, "This account has been deactivated. Contact the administrator.")
             return redirect("kura:login")
@@ -47,6 +51,9 @@ class SessionValidationMiddleware:
         # Log out locked accounts and display the unlock timestamp.
         if account_user and account_user.locked_until and account_user.locked_until > timezone.now():
             lock_time = timezone.localtime(account_user.locked_until).strftime("%d %b, %H:%M")
+            if not request.user.is_authenticated:
+                request.user = account_user
+            log_security_event(request, "session.invalid", {"reason": "locked"}, level=logging.WARNING)
             logout(request)
             messages.error(request, f"This account is currently locked until {lock_time}.")
             return redirect("kura:login")
@@ -56,24 +63,46 @@ class SessionValidationMiddleware:
             session_id = request.session.get("user_session_id")
             if session_id:
                 try:
-                    active_session = UserSession.objects.filter(
+                    user_session = UserSession.objects.filter(
                         id=session_id,
                         user=request.user,
-                        revoked_at__isnull=True,
-                        expires_at__gt=timezone.now(),
                     ).first()
 
+                    if not user_session or user_session.revoked_at is not None:
+                        reason = "revoked"
+                    elif user_session.expires_at <= timezone.now():
+                        reason = "expired"
+                    else:
+                        reason = None
+
                     # End revoked or expired sessions and ask the user to log in again.
-                    if not active_session:
+                    if reason:
+                        log_security_event(request, "session.invalid", {"reason": reason}, level=logging.WARNING)
                         logout(request)
                         messages.error(request, "Your session was ended. Please sign in again.")
                         return redirect("kura:login")
                 except (ValueError, TypeError):
+                    log_security_event(request, "session.invalid", {"reason": "revoked"}, level=logging.WARNING)
                     logout(request)
                     messages.error(request, "Your session was ended. Please sign in again.")
                     return redirect("kura:login")
 
-        return self.get_response(request)
+        response = self.get_response(request)
+        response.setdefault(
+            "Permissions-Policy",
+            "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
+        )
+        return response
+
+
+def add_no_store_headers(response):
+    """
+    Marks an authenticated response as sensitive so browsers and proxies do not cache it.
+    Used for every response path in SecurityEnforcementMiddleware, including redirects.
+    """
+    response["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    response["Pragma"] = "no-cache"
+    return response
 
 
 class SecurityEnforcementMiddleware:
@@ -95,32 +124,31 @@ class SecurityEnforcementMiddleware:
 
         # Allow static files, media uploads, and logout without redirection.
         if settings.STATIC_URL and path.startswith(settings.STATIC_URL):
-            return self.get_response(request)
+            return add_no_store_headers(self.get_response(request))
         if settings.MEDIA_URL and settings.MEDIA_URL != "/" and path.startswith(settings.MEDIA_URL):
-            return self.get_response(request)
+            return add_no_store_headers(self.get_response(request))
         if path == reverse("kura:logout"):
-            return self.get_response(request)
+            return add_no_store_headers(self.get_response(request))
 
-        # Force password change on first login.
+        # Force password change on first login. The redirect and the allowed page
+        # both carry no-store, so a sensitive onboarding page is never cached.
         password_change_url = reverse("kura:password_change")
         if request.user.must_change_password:
             if path != password_change_url:
-                return redirect("kura:password_change")
-            return self.get_response(request)
+                return add_no_store_headers(redirect("kura:password_change"))
+            return add_no_store_headers(self.get_response(request))
 
         # Force mandatory MFA enrollment before accessing other pages.
         mfa_setup_url = reverse("kura:mfa_setup")
         mfa_complete_url = reverse("kura:mfa_setup_complete")
         if not request.user.mfa_enabled:
             if path not in (mfa_setup_url, mfa_complete_url, password_change_url):
-                return redirect("kura:mfa_setup")
+                return add_no_store_headers(redirect("kura:mfa_setup"))
 
         response = self.get_response(request)
 
         # Prevent browser caching of sensitive authenticated content.
-        response["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
-        response["Pragma"] = "no-cache"
-        return response
+        return add_no_store_headers(response)
 
 
 class RateLimitMiddleware:
@@ -151,16 +179,18 @@ class RateLimitMiddleware:
             cache_key = f"rate_limit_autosave_{user_key}"
 
         if limit:
-            from django.core.cache import cache
+            from django.core.cache import caches
             from django.http import HttpResponse
 
-            count = cache.get(cache_key, 0)
+            # Use the shared DatabaseCache so all Gunicorn workers enforce one counter (AUTH-08).
+            ratelimit_cache = caches["ratelimit"]
+            count = ratelimit_cache.get(cache_key, 0)
             if count >= limit:
                 # Record only the rate-limit bucket, never a submitted filename or file data.
                 bucket = "upload" if "upload" in path else "autosave"
                 log_security_event(request, "ratelimit.hit", {"bucket": bucket}, logging.WARNING)
                 return HttpResponse("Rate limit exceeded. Please wait before retrying.", status=429)
-            cache.set(cache_key, count + 1, timeout=window)
+            ratelimit_cache.set(cache_key, count + 1, timeout=window)
 
         return self.get_response(request)
 
@@ -182,8 +212,15 @@ class RowLevelSecurityMiddleware:
             try:
                 with connection.cursor() as cursor:
                     cursor.execute("SET kura.current_user_id = %s;", [str(request.user.id)])
-            except Exception:
-                pass
+            except Exception as error:
+                # Fail closed: database policies treat a missing user id as unrestricted.
+                log_security_event(
+                    request,
+                    "rls.context_failed",
+                    {"error_type": error.__class__.__name__},
+                    level=logging.ERROR,
+                )
+                return HttpResponse("Service unavailable.", status=503)
 
         response = self.get_response(request)
 
@@ -194,7 +231,14 @@ class RowLevelSecurityMiddleware:
             try:
                 with connection.cursor() as cursor:
                     cursor.execute("RESET kura.current_user_id;")
-            except Exception:
-                pass
+            except Exception as error:
+                # Log reset failure and close connection so stale context cannot leak.
+                log_security_event(
+                    request,
+                    "rls.reset_failed",
+                    {"error_type": error.__class__.__name__},
+                    level=logging.WARNING,
+                )
+                connection.close()
 
         return response
