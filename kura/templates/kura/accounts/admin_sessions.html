@@ -1,75 +1,126 @@
 {% extends "kura/base.html" %}
 
-{% block title %}Sessions - Kura{% endblock %}
+{% block title %}Active sessions - Kura{% endblock %}
+
+{% block breadcrumbs %}
+<ol class="flex items-center gap-1.5 text-sm">
+    <li><a href="{% url 'kura:home' %}" class="k-muted hover:text-primary">Dashboard</a></li>
+    <li aria-hidden="true" class="k-muted">/</li>
+    <li aria-current="page" class="font-medium text-base-content">Active sessions</li>
+</ol>
+{% endblock %}
 
 {% block content %}
-<!-- Explain that this page is for administrators managing all users' sessions. -->
 <div class="space-y-6">
-    <header>
-        <h1 class="text-2xl font-bold">Sessions</h1>
-        <p>Search and manage sessions for all users.</p>
+    <header class="space-y-1">
+        <p class="k-eyebrow">Administration</p>
+        <h1 class="text-2xl font-bold">Active sessions</h1>
+        <p class="text-sm k-muted">Everyone currently signed in to Kura.</p>
     </header>
 
-    <!-- Submit search filters as GET parameters validated by the server. -->
-    <form method="get" class="card bg-base-100 border border-base-300 p-4 space-y-3">
-        {{ form.as_p }}
-        <div class="flex gap-2">
-            <button type="submit" class="btn btn-primary btn-sm">Apply filters</button>
+    <!-- Render all fields of AdminSessionFilterForm using the shared field partial. -->
+    <form method="get" class="k-card p-4 space-y-4 bg-base-100" role="search">
+        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            {% for field in form %}
+            {% include "kura/_field.html" with field=field %}
+            {% endfor %}
+        </div>
+        <div class="flex items-center justify-end gap-2">
             <a href="{% url 'kura:admin_sessions' %}" class="btn btn-ghost btn-sm">Clear</a>
+            <button type="submit" class="btn btn-outline btn-sm">Apply</button>
         </div>
     </form>
 
-    <!-- An exact email search identifies the one user whose sessions can be ended together. -->
     {% if selected_user %}
-    <details>
-        <summary class="btn btn-error btn-outline btn-sm">End all sessions for {{ selected_user.email }}</summary>
-        <p>End all active sessions for this user?</p>
-        <form method="post" action="{% url 'kura:admin_sessions_revoke' %}">
-            {% csrf_token %}
-            <input type="hidden" name="action" value="all">
-            <input type="hidden" name="user_id" value="{{ selected_user.id }}">
-            <button type="submit" class="btn btn-error btn-sm">Confirm ending all sessions</button>
-        </form>
-    </details>
+    <div class="k-card p-4 border-error flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+        <div>
+            <p class="text-sm font-semibold">All sessions for {{ selected_user.email }}</p>
+            <p class="text-xs k-muted">End all active sessions or manage account lock/status immediately.</p>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+            {% if selected_user.id != user.id %}
+            <form method="post" action="{% url 'kura:user_lock_toggle' selected_user.id %}" class="inline">
+                {% csrf_token %}
+                <input type="hidden" name="next" value="{% url 'kura:admin_sessions' %}?q={{ selected_user.email|urlencode }}">
+                <button type="submit" class="btn btn-outline btn-sm">Lock / Unlock</button>
+            </form>
+            {% if selected_user.is_active %}
+            <form method="post" action="{% url 'kura:user_deactivate' selected_user.id %}" class="inline" data-confirm-action="Deactivate {{ selected_user.email }}? Their sessions end immediately.">
+                {% csrf_token %}
+                <input type="hidden" name="next" value="{% url 'kura:admin_sessions' %}">
+                <button type="submit" class="btn btn-outline btn-error btn-sm">Deactivate account</button>
+            </form>
+            {% endif %}
+            {% endif %}
+            <form method="post" action="{% url 'kura:admin_sessions_revoke' %}" data-confirm-action="End all active sessions for {{ selected_user.email }}?">
+                {% csrf_token %}
+                <input type="hidden" name="action" value="all">
+                <input type="hidden" name="user_id" value="{{ selected_user.id }}">
+                <button type="submit" class="btn btn-outline btn-error btn-sm">End all sessions</button>
+            </form>
+        </div>
+    </div>
     {% endif %}
 
-    <!-- Show session details without exposing session tokens or their hashes. -->
-    <div class="overflow-x-auto bg-base-100 border border-base-300 rounded-box">
-        <table class="table table-sm w-full">
+    <div class="flex items-center justify-between">
+        <p class="text-sm k-muted k-num">{% if page_obj %}{{ page_obj.paginator.count }} session{{ page_obj.paginator.count|pluralize }}{% else %}{{ sessions|length }} session{{ sessions|length|pluralize }}{% endif %}</p>
+    </div>
+
+    <div class="k-card p-0 overflow-x-auto">
+        <table class="k-table">
             <caption class="sr-only">User sessions</caption>
-            <thead class="bg-base-200"><tr><th>User</th><th>Device</th><th>IP address</th><th>Started</th><th>Status</th><th>Action</th></tr></thead>
+            <thead>
+                <tr>
+                    <th class="k-sticky-col">User</th>
+                    <th>Device</th>
+                    <th>IP address</th>
+                    <th>Started</th>
+                    <th>Status</th>
+                    <th class="text-right">Action</th>
+                </tr>
+            </thead>
             <tbody>
                 {% for session in sessions %}
                 <tr>
-                    <td>{{ session.user.get_full_name|default:session.user.email }}<br>{{ session.user.email }}</td>
-                    <td>{{ session.user_agent|default:"Unknown device" }}</td>
-                    <td>{{ session.ip_address|default:"Unknown" }}</td>
-                    <td>{{ session.created_at|date:"j M Y, H:i" }}</td>
-                    <td>
-                        {% if session.revoked_at %}Revoked
-                        {% elif session.id|stringformat:"s" == current_session_id %}This device
-                        {% else %}{{ form.cleaned_data.state|default:"Active"|capfirst }}{% endif %}
+                    <td class="k-sticky-col">
+                        <span class="font-medium text-sm">{% if session.user.first_name or session.user.last_name %}{{ session.user.first_name }} {{ session.user.last_name }}{% else %}{{ session.user.email }}{% endif %}</span>
+                        <span class="block text-xs k-muted">{{ session.user.email }}</span>
                     </td>
+                    <td class="text-xs">{{ session.user_agent|default:"Unknown device" }}</td>
+                    <td class="k-num text-xs">{{ session.ip_address|default:"Unknown" }}</td>
+                    <td class="text-xs k-muted k-num">{{ session.created_at|date:"j M Y, H:i" }}</td>
                     <td>
+                        {% if session.revoked_at %}
+                        {% include "kura/_status_badge.html" with kind="session" value="revoked" %}
+                        {% elif session.id|stringformat:"s" == current_session_id %}
+                        {% include "kura/_status_badge.html" with kind="session" value="this_device" %}
+                        {% elif form.cleaned_data.state == 'expired' %}
+                        {% include "kura/_status_badge.html" with kind="session" value="expired" %}
+                        {% else %}
+                        {% include "kura/_status_badge.html" with kind="session" value="active" %}
+                        {% endif %}
+                    </td>
+                    <td class="text-right">
                         {% if not session.revoked_at and form.cleaned_data.state != 'expired' %}
-                        <details>
-                            <summary class="btn btn-error btn-outline btn-sm">End session</summary>
-                            <p>End this session for {{ session.user.email }}?</p>
-                            <form method="post" action="{% url 'kura:admin_sessions_revoke' %}">
-                                {% csrf_token %}
-                                <input type="hidden" name="action" value="one">
-                                <input type="hidden" name="session_id" value="{{ session.id }}">
-                                <button type="submit" class="btn btn-error btn-sm">Confirm ending session</button>
-                            </form>
-                        </details>
+                        <form method="post" action="{% url 'kura:admin_sessions_revoke' %}" data-confirm-action="End this session for {{ session.user.email }}?">
+                            {% csrf_token %}
+                            <input type="hidden" name="action" value="one">
+                            <input type="hidden" name="session_id" value="{{ session.id }}">
+                            <button type="submit" class="btn btn-outline btn-error btn-sm">End session</button>
+                        </form>
                         {% endif %}
                     </td>
                 </tr>
                 {% empty %}
-                <tr><td colspan="6">No sessions match these filters.</td></tr>
+                <tr>
+                    <td colspan="6" class="p-8 text-center">
+                        {% include "kura/_empty.html" with icon="sessions" title="No sessions found" text="No sessions match these filters." %}
+                    </td>
+                </tr>
                 {% endfor %}
             </tbody>
         </table>
     </div>
+    {% include "kura/_pagination.html" %}
 </div>
 {% endblock %}
