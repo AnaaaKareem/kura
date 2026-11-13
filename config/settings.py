@@ -31,7 +31,7 @@ load_dotenv(BASE_DIR / ".env")
 # Helper to read secrets from Docker secrets mount (/run/secrets/<name>) or environment variables
 def read_secret(name, fallback=""):
     """
-    Reads a sensitive credential, checking Docker secrets (/run/secrets/<name>) first,
+    Reads a sensitive credential, checking Docker secrets mount (/run/secrets/<name>) first,
     then falling back to environment variables.
     """
     secret_file = Path(f"/run/secrets/{name}")
@@ -85,7 +85,6 @@ INSTALLED_APPS = [
     "django_otp",
     "django_otp.plugins.otp_totp",
     "django_otp.plugins.otp_static",
-    "two_factor",
     "mfa",
     "kura.apps.KuraConfig",
 ]
@@ -138,6 +137,7 @@ TEMPLATES = [
                 "django.template.context_processors.request",
                 "django.contrib.auth.context_processors.auth",
                 "django.contrib.messages.context_processors.messages",
+                "kura.context_processors.nav_roles",
             ],
         },
     },
@@ -276,12 +276,19 @@ DEFAULT_FROM_EMAIL = os.environ.get("DEFAULT_FROM_EMAIL", "Kura <noreply@kura.ed
 # a visitor sent (which an attacker could choose: "password reset poisoning").
 SITE_URL = os.environ.get("SITE_URL", "http://localhost:8000").rstrip("/")
 
-# Use PostgreSQL for Registrar search limits so all application workers share them.
+# Use PostgreSQL for Registrar search limits and request rate limits so all
+# application workers share one counter (LocMemCache is per worker, so limits
+# otherwise multiply by the number of Gunicorn workers; AUTH-08).
 CACHES = {
     "default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"},
     "search_limits": {
         "BACKEND": "django.core.cache.backends.db.DatabaseCache",
         "LOCATION": "kura_search_cache",
+        "OPTIONS": {"MAX_ENTRIES": 1000000},
+    },
+    "ratelimit": {
+        "BACKEND": "django.core.cache.backends.db.DatabaseCache",
+        "LOCATION": "kura_ratelimit_cache",
         "OPTIONS": {"MAX_ENTRIES": 1000000},
     },
 }
@@ -295,6 +302,8 @@ PASSWORD_HASHERS = [
     "django.contrib.auth.hashers.BCryptSHA256PasswordHasher",
     "django.contrib.auth.hashers.ScryptPasswordHasher",
 ]
+# Number of previous password hashes kept to prevent password reuse (AUTH-06).
+PASSWORD_HISTORY_COUNT = 5
 
 
 # Authentication and login routing
@@ -331,7 +340,11 @@ TRUST_PROXY_IP_HEADER = os.environ.get("TRUST_PROXY_IP_HEADER", "False").lower()
 SESSION_COOKIE_SECURE = not DEBUG
 SESSION_COOKIE_HTTPONLY = True
 SESSION_COOKIE_SAMESITE = "Lax"
-SESSION_COOKIE_AGE = 1800  # 30-minute idle session timeout
+SESSION_COOKIE_AGE = 1800  # 30-minute idle session timeout (cookie lifetime)
+# Hard cap on total session length regardless of activity (ACL-07):
+# SESSION_COOKIE_AGE bounds cookie age/idle window, while SESSION_ABSOLUTE_HOURS
+# enforces an absolute deadline in UserSession.expires_at.
+SESSION_ABSOLUTE_HOURS = 12
 SESSION_EXPIRE_AT_BROWSER_CLOSE = True
 
 CSRF_COOKIE_SECURE = not DEBUG
