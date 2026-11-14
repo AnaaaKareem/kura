@@ -19,8 +19,9 @@ services:
       # pgEdge layout: the cluster lives in /var/lib/pgsql/17/data (the image
       # pre-creates this path with the correct postgres ownership).
       - postgres_data:/var/lib/pgsql/17/data
-      # pgBackRest WAL archive and backup repository storage.
+      # pgBackRest WAL archive and backup repository storage (repo1 primary, repo2 off-site mount).
       - postgres_backups:/var/lib/pgbackrest
+      - "${KURA_OFFSITE_BACKUP_DIR:-postgres_backups_offsite}:/var/lib/pgbackrest-offsite"
       # Mutual TLS: PostgreSQL's own certificate and key, plus the CA certificate
       # used to check client certificates. Only these three files are mounted, so
       # this container never sees another service's key or the CA private key.
@@ -29,8 +30,10 @@ services:
       - ./certs/internal/db.key:/var/lib/postgresql/certs/db.key:ro
       # Runs once on first start: creates the least-privilege roles and grants.
       - ./docker/postgres/init-roles.sql:/docker-entrypoint-initdb.d/01-init-roles.sql:ro
-      # pgBackRest configuration (points at the pgEdge data path).
+      # pgBackRest configuration and wrapper (supplies PGBACKREST_REPO1_CIPHER_PASS from Docker secret).
       - ./docker/postgres/pgbackrest.conf:/etc/pgbackrest/pgbackrest.conf:ro
+      - ./docker/postgres/entrypoint.sh:/usr/local/bin/kura-db-entrypoint.sh:ro
+      - ./docker/postgres/pgbackrest-wrapper.sh:/usr/local/bin/pgbackrest:ro
       # Backup and restore operators available inside the container.
       - ./docker/postgres/backup.sh:/usr/local/bin/backup.sh:ro
       - ./docker/postgres/restore.sh:/usr/local/bin/restore.sh:ro
@@ -52,9 +55,13 @@ services:
       # UTF-8 database with page checksums (the image defaults to a C locale).
       POSTGRES_INITDB_ARGS: --encoding=UTF8 --locale=C.UTF-8 --data-checksums
       PGDATA: /var/lib/pgsql/17/data
+    # Wrap the image entrypoint so PostgreSQL exports PGBACKREST_REPO1_CIPHER_PASS
+    # from /run/secrets/backup_encryption_key for archive_command/restore_command.
+    entrypoint: ["/usr/local/bin/kura-db-entrypoint.sh"]
     # Point the server at the mounted configuration and authentication files,
     # overriding the default copies generated inside the data directory.
     command:
+      - postgres
       - -c
       - config_file=/etc/postgresql/postgresql.conf
       - -c
@@ -208,10 +215,9 @@ services:
 
   # ============================================================================
   # Database Migrations (one-off job, never left running)
-  # Runs "manage.py migrate" as kura-admin, the database owner, because creating
-  # and changing tables needs more rights than kura_app has. It is the only Kura
-  # container given the kura-admin password, and it exits when it is done.
-  # The "tools" profile stops "docker compose up" from starting it. Run it with:
+  # Runs "manage.py migrate" as kura_migrator over mutual TLS (CN=kura_migrator),
+  # never as superuser kura-admin. The "tools" profile stops "docker compose up"
+  # from starting it. Run it with:
   #   docker compose run --rm migrate
   # ============================================================================
   migrate:
@@ -222,26 +228,29 @@ services:
       - /tmp:size=64M,mode=1777
     command: ["python", "manage.py", "migrate", "--noinput"]
     volumes:
-      # Only the CA certificate, to check it is really talking to our database.
+      # CA certificate plus kura_migrator's client certificate and key for mTLS.
       - ./certs/internal/ca.crt:/certs/internal/ca.crt:ro
+      - ./certs/internal/migrator.crt:/certs/internal/migrator.crt:ro
+      - ./certs/internal/migrator.key:/certs/internal/migrator.key:ro
     # backend only: it needs the database and nothing else.
     networks:
       - backend
     secrets:
-      - db_password
       - django_secret_key
     environment:
       DEBUG: "False"
       DATABASE_NAME: kura
-      DATABASE_USER: kura-admin
+      DATABASE_USER: kura_migrator
       DATABASE_HOST: db
       DATABASE_PORT: "5432"
       # Migrations never encrypt anything, so this job does not talk to Vault.
       VAULT_ENABLED: "False"
-      # Password login (pg_hba.conf "scram-sha-256") inside TLS, and the
-      # database's certificate must be signed by our CA and named "db".
+      # Client-certificate login (pg_hba.conf "cert clientcert=verify-full")
+      # inside verified TLS; no superuser password needed.
       DB_SSL_MODE: "verify-full"
       DB_SSL_ROOTCERT: "/certs/internal/ca.crt"
+      DB_SSL_CERT: "/certs/internal/migrator.crt"
+      DB_SSL_KEY: "/certs/internal/migrator.key"
     cap_drop:
       - ALL
     security_opt:
@@ -353,6 +362,15 @@ services:
     image: netbirdio/dashboard:v2.96.0-rootless@sha256:0f0097965c36bd4702eae6cdb007d6398ea7783f3d395942c909c7fb55a827d4
     container_name: kura-netbird-dashboard
     restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=16M,mode=1777
+      - /var/lib/nginx:size=16M,mode=1777
+      - /var/log/nginx:size=8M,mode=1777
+    volumes:
+      # Named volumes hold the runtime-templated nginx config and static HTML rewritten by init_react_envs.sh.
+      - netbird_dashboard_conf:/etc/nginx/http.d
+      - netbird_dashboard_html:/usr/share/nginx/html
     environment:
       # Where the dashboard (running in the admin's browser) finds the server.
       NETBIRD_MGMT_API_ENDPOINT: "https://netbird.kura.lan"
@@ -950,6 +968,8 @@ services:
       # Script-health and app-metric files written by the cron jobs (WP11).
       # Set KURA_METRICS_DIR=/var/lib/kura-metrics in .env on the VM.
       - ${KURA_METRICS_DIR:-./var/metrics}:/var/lib/kura-metrics:ro
+      # Host cron job logs (/var/log/kura/*.log), mounted read-only into Alloy.
+      - ${KURA_LOG_DIR:-./var/log/kura}:/var/log/kura:ro
       # Host CPU, memory, disk and network figures, read-only (WP3).
       - /proc:/host/proc:ro
       - /sys:/host/sys:ro
@@ -1076,6 +1096,9 @@ services:
     image: grafana/grafana:13.3.0@sha256:488984b716c0862639f91a698adbe2862677a5a07bad42da5f03f3030883b205
     container_name: kura-grafana
     restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=64M,mode=1777
     ports:
       # Published on loopback only, so it cannot be reached from any network
       # interface. The host-layer step re-binds it to the NetBird (wt0) address.
@@ -1104,6 +1127,8 @@ services:
       - grafana_admin_password
     networks:
       - observability
+    cap_drop:
+      - ALL
     security_opt:
       - no-new-privileges:true
     mem_limit: 512m
@@ -1139,6 +1164,11 @@ services:
     image: netbirdio/netbird:0.82.0@sha256:eca5b274c635bfbb04ec6724a0712d1146190dd450eea199eeb83916fdd94965
     container_name: kura-netbird
     restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=16M,mode=1777
+      - /var/run:size=8M,mode=1777
+      - /var/log/netbird:size=8M,mode=1777
     network_mode: host
     # The self-hosted server's name, reached through netbird-proxy on this host.
     extra_hosts:
@@ -1336,12 +1366,18 @@ volumes:
     name: kura_vault_data
   postgres_backups:
     name: kura_postgres_backups
+  postgres_backups_offsite:
+    name: kura_postgres_backups_offsite
   relay_queue:
     name: kura_relay_queue
   netbird_server_data:
     name: kura_netbird_server_data
   netbird_server_tmp:
     name: kura_netbird_server_tmp
+  netbird_dashboard_conf:
+    name: kura_netbird_dashboard_conf
+  netbird_dashboard_html:
+    name: kura_netbird_dashboard_html
 
 # ==============================================================================
 # Docker Secrets

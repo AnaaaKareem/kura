@@ -108,28 +108,31 @@ vault_root audit enable file file_path=stdout > /dev/null
 
 # 4. Transit engine and the key that encrypts authenticator seeds. Vault keeps
 #    the key inside; Django can only ask Vault to use it.
-echo "[4/9] Creating the kura-mfa and kura-answer-keys encryption keys..."
+echo "[4/9] Creating the kura-mfa, kura-answer-keys, and kura-files encryption keys..."
 vault_root secrets enable transit > /dev/null
 vault_root write -f transit/keys/kura-mfa type=aes256-gcm96 > /dev/null
 #    A second key, used only for exam answer keys (ExamAnswerKey.answer_key_json).
 vault_root write -f transit/keys/kura-answer-keys type=aes256-gcm96 > /dev/null
-#    Rotate both Transit keys every 30 days (720h). Vault Transit keeps old
-#    key versions, so previously encrypted MFA seeds and answer keys still decrypt (LOG-05).
+#    An RSA-4096 key used to wrap per-file AES-256-GCM data keys (FileContent.wrapped_key).
+vault_root write -f transit/keys/kura-files type=rsa-4096 > /dev/null
+#    Rotate Transit keys every 30 days (720h). Vault Transit keeps old
+#    key versions, so previously encrypted seeds, answer keys, and file keys still decrypt (LOG-05).
 vault_root write transit/keys/kura-mfa/config auto_rotate_period=720h > /dev/null
 vault_root write transit/keys/kura-answer-keys/config auto_rotate_period=720h > /dev/null
+vault_root write transit/keys/kura-files/config auto_rotate_period=720h > /dev/null
 
 # 5. Temporary database users.
 echo "[5/9] Setting up temporary database users..."
 
 #    a) In PostgreSQL (as kura-admin through the container's local socket):
 #       make kura_app NOLOGIN and create vault_admin (docker/postgres/vault-roles.sql).
-docker compose exec -T db psql -q -U kura-admin -d kura -v ON_ERROR_STOP=1 < docker/postgres/vault-roles.sql > /dev/null
+docker compose exec -T db sh -c 'PGPASSWORD="$(tr -d "\r\n" < /run/secrets/db_password)" exec psql -q -U kura-admin -d kura -v ON_ERROR_STOP=1' < docker/postgres/vault-roles.sql > /dev/null
 
 #    b) Give vault_admin a random first password. It only lives for a moment:
 #       step d) replaces it with one that only Vault knows.
 FIRST_PASSWORD=$(openssl rand -hex 24)
 printf "ALTER ROLE vault_admin WITH PASSWORD '%s';\n" "$FIRST_PASSWORD" | \
-    docker compose exec -T db psql -q -U kura-admin -d kura -v ON_ERROR_STOP=1
+    docker compose exec -T db sh -c 'PGPASSWORD="$(tr -d "\r\n" < /run/secrets/db_password)" exec psql -q -U kura-admin -d kura -v ON_ERROR_STOP=1'
 
 #    c) Connect Vault's database engine to PostgreSQL:
 #       - TLS with the database certificate checked (verify-full) and Vault's
@@ -212,7 +215,7 @@ echo "$INTERMEDIATE_CERT" | vault_root write pki_int/intermediate/set-signed cer
 # service names (alloy = the metrics collector's PostgreSQL login) (plus localhost / 127.0.0.1 for health checks inside a
 # container), for at most 1 year, usable as both server and client certificate.
 vault_root write pki_int/roles/kura-service \
-    allowed_domains="nginx,waf,web,db,vault,relay,alloy,netbird.kura.lan,localhost" \
+    allowed_domains="nginx,waf,web,db,vault,relay,alloy,kura_migrator,netbird.kura.lan,localhost" \
     allow_bare_domains=true \
     allow_subdomains=false \
     allow_wildcard_certificates=false \
