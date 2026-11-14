@@ -109,6 +109,8 @@ MIDDLEWARE = [
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
     "django.contrib.auth.middleware.AuthenticationMiddleware",
+    # Fail-closed global login gate: every view requires login unless @login_not_required (O8).
+    "django.contrib.auth.middleware.LoginRequiredMiddleware",
     # Enforces database Row-Level Security (RLS) context based on authenticated user
     "kura.middleware.RowLevelSecurityMiddleware",
     # Attaches verified OTP device state to request.user
@@ -162,11 +164,12 @@ DATABASES = {
 
 # ==============================================================================
 # Database Mutual TLS (mTLS) Settings (Hop 2: Django -> PostgreSQL)
-# Security: enforces verify-full SSL mode and client certificates in production.
-# When DB_SSL_MODE is omitted (development/testing), standard connection is used.
+# Security: defaults to verify-full when DEBUG is False and DATABASE_HOST is not
+# loopback; local development/test runners on localhost stay usable unless overridden.
 # ==============================================================================
 DB_OPTIONS = {}
-DB_SSL_MODE = os.environ.get("DB_SSL_MODE", "")
+_default_db_ssl_mode = "" if (DEBUG or DATABASES["default"]["HOST"] in ("localhost", "127.0.0.1", "::1")) else "verify-full"
+DB_SSL_MODE = os.environ.get("DB_SSL_MODE", _default_db_ssl_mode)
 if DB_SSL_MODE:
     DB_OPTIONS["sslmode"] = DB_SSL_MODE
     if os.environ.get("DB_SSL_ROOTCERT"):
@@ -294,11 +297,10 @@ CACHES = {
 }
 
 
-# Password hashing with Argon2id primary
+# Password hashing with Argon2id primary (legacy SHA-1 hasher removed)
 PASSWORD_HASHERS = [
     "django.contrib.auth.hashers.Argon2PasswordHasher",
     "django.contrib.auth.hashers.PBKDF2PasswordHasher",
-    "django.contrib.auth.hashers.PBKDF2SHA1PasswordHasher",
     "django.contrib.auth.hashers.BCryptSHA256PasswordHasher",
     "django.contrib.auth.hashers.ScryptPasswordHasher",
 ]
@@ -311,9 +313,9 @@ LOGIN_URL = "kura:login"
 LOGIN_REDIRECT_URL = "kura:home"
 
 
-# Brute-force protection via django-axes
-AXES_FAILURE_LIMIT = 5
-AXES_COOLOFF_TIME = 1
+# Brute-force protection via django-axes (callables read the live SecurityPolicy row)
+AXES_FAILURE_LIMIT = "kura.views.get_axes_failure_limit"
+AXES_COOLOFF_TIME = "kura.views.get_axes_cooloff_timedelta"
 AXES_RESET_ON_SUCCESS = True
 AXES_LOCKOUT_PARAMETERS = ["ip_address", ["username", "ip_address"]]
 AXES_LOCKOUT_CALLABLE = "kura.views.axes_lockout_callable"
@@ -340,10 +342,11 @@ TRUST_PROXY_IP_HEADER = os.environ.get("TRUST_PROXY_IP_HEADER", "False").lower()
 SESSION_COOKIE_SECURE = not DEBUG
 SESSION_COOKIE_HTTPONLY = True
 SESSION_COOKIE_SAMESITE = "Lax"
-SESSION_COOKIE_AGE = 1800  # 30-minute idle session timeout (cookie lifetime)
+SESSION_COOKIE_AGE = 1800  # 30-minute sliding idle session timeout (refreshed on each request)
+SESSION_SAVE_EVERY_REQUEST = True
 # Hard cap on total session length regardless of activity (ACL-07):
-# SESSION_COOKIE_AGE bounds cookie age/idle window, while SESSION_ABSOLUTE_HOURS
-# enforces an absolute deadline in UserSession.expires_at.
+# SESSION_COOKIE_AGE + SESSION_SAVE_EVERY_REQUEST enforces sliding idle expiry,
+# while SESSION_ABSOLUTE_HOURS enforces an absolute deadline in UserSession.expires_at.
 SESSION_ABSOLUTE_HOURS = 12
 SESSION_EXPIRE_AT_BROWSER_CLOSE = True
 
@@ -453,6 +456,12 @@ VAULT_TRANSIT_KEY = os.environ.get("VAULT_TRANSIT_KEY", "kura-mfa")
 # A separate Transit key encrypts exam answer keys (ExamAnswerKey.answer_key_json),
 # so the MFA key and the answer-key key can be managed and audited separately.
 VAULT_ANSWER_KEYS_KEY = os.environ.get("VAULT_ANSWER_KEYS_KEY", "kura-answer-keys")
+# RSA-4096 Transit key used to wrap per-file AES-256-GCM data keys (FileContent.wrapped_key).
+VAULT_FILES_KEY = os.environ.get("VAULT_FILES_KEY", "kura-files")
+ALLOW_LEGACY_UNENCRYPTED_FILE_READS = os.environ.get("ALLOW_LEGACY_UNENCRYPTED_FILE_READS", "False").lower() in (
+    "true",
+    "1",
+)
 VAULT_TRANSIT_MOUNT = os.environ.get("VAULT_TRANSIT_MOUNT", "transit")
 VAULT_DB_MOUNT = os.environ.get("VAULT_DB_MOUNT", "database")
 VAULT_DB_ROLE = os.environ.get("VAULT_DB_ROLE", "kura-app")
