@@ -5,12 +5,10 @@ from django.conf import settings
 from django.contrib.auth.models import AbstractBaseUser, BaseUserManager
 from django.core.exceptions import ValidationError
 from django.core.validators import MinValueValidator, MaxValueValidator
-from django.db import models
+from django.db import DatabaseError, models
 
 
-# ==========================================
 # Custom PostgreSQL column types
-# ==========================================
 
 
 class FixedCharField(models.CharField):
@@ -20,16 +18,12 @@ class FixedCharField(models.CharField):
     """
 
     def db_type(self, connection):
-        """
-        Returns the PostgreSQL column type for this fixed-width character field.
-        """
+        """Return the PostgreSQL column type for this fixed-width character field."""
         return f"char({self.max_length})"
 
 
 def validate_cidr(value):
-    """
-    Checks that a value is a valid CIDR network address.
-    """
+    """Check that a value is a valid CIDR network address."""
     try:
         ipaddress.ip_network(str(value), strict=True)
     except ValueError:
@@ -45,39 +39,29 @@ class CIDRField(models.Field):
     description = "PostgreSQL CIDR network"
 
     def __init__(self, *args, **kwargs):
-        """
-        Initializes a CIDR database field with its maximum string length and validator.
-        """
+        """Initializes a CIDR database field with its maximum string length and validator."""
         kwargs.setdefault("max_length", 43)
         super().__init__(*args, **kwargs)
         self.validators.append(validate_cidr)
 
     def db_type(self, connection):
-        """
-        Returns the database column type used to store this network field.
-        """
+        """Return the database column type used to store this network field."""
         return "cidr"
 
     def from_db_value(self, value, expression, connection):
-        """
-        Converts a CIDR value loaded from the database into a Python string.
-        """
+        """Converts a CIDR value loaded from the database into a Python string."""
         if value is None:
             return None
         return str(value)
 
     def to_python(self, value):
-        """
-        Converts an assigned CIDR value into the field's Python representation.
-        """
+        """Converts an assigned CIDR value into the field's Python representation."""
         if value in (None, ""):
             return None
         return str(value)
 
     def get_prep_value(self, value):
-        """
-        Prepares a CIDR value for saving to PostgreSQL.
-        """
+        """Prepares a CIDR value for saving to PostgreSQL."""
         if value in (None, ""):
             return None
         return str(ipaddress.ip_network(str(value), strict=True))
@@ -113,9 +97,7 @@ ALLOWED_UPLOAD_MIME_TYPES = [
 MAX_UPLOAD_BYTES = 26214400
 
 
-# ==========================================
 # Enumerations
-# ==========================================
 
 
 class AcademicLevel(models.TextChoices):
@@ -293,9 +275,7 @@ class AppealStatus(models.TextChoices):
     REJECTED = "rejected", "Rejected"
 
 
-# ==========================================
 # User Manager & Custom User Model
-# ==========================================
 
 
 class UserManager(BaseUserManager):
@@ -305,9 +285,7 @@ class UserManager(BaseUserManager):
     """
 
     def create_user(self, email, password=None, **extra_fields):
-        """
-        Creates and saves a user account with a normalized email address.
-        """
+        """Create and save a user account with a normalized email address."""
         if not email:
             raise ValueError("The Email field must be set")
         email = self.normalize_email(email)
@@ -320,9 +298,7 @@ class UserManager(BaseUserManager):
         return user
 
     def create_superuser(self, email, password=None, **extra_fields):
-        """
-        Creates a user with active status and the Admin system role.
-        """
+        """Create a user with active status and the Admin system role."""
         extra_fields.setdefault("is_active", True)
         user = self.create_user(email, password, **extra_fields)
         admin_role, _ = Role.objects.get_or_create(
@@ -336,7 +312,7 @@ class UserManager(BaseUserManager):
 class User(AbstractBaseUser):
     """
     User accounts, authentication credentials, and multi-factor settings.
-    Passwords use Argon2id hashes, and failed-login lockouts live separately in the login attempts table.
+    Passwords use Argon2id hashes, and failed-login lockouts live in django-axes tables.
     """
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
@@ -349,11 +325,13 @@ class User(AbstractBaseUser):
     is_active = models.BooleanField(default=True)
     must_change_password = models.BooleanField(default=True)
     # Admin-imposed lock from the user management interface.
-    # Failed login attempts use separate, temporary locks tracked in login_attempts.
+    # Failed login attempts use separate, temporary locks tracked in django-axes.
     locked_until = models.DateTimeField(null=True, blank=True)
     last_login = models.DateTimeField(null=True, blank=True, db_column="last_login_at")
     password_changed_at = models.DateTimeField(null=True, blank=True)
     deactivated_at = models.DateTimeField(null=True, blank=True)
+    is_processing_restricted = models.BooleanField(default=False)
+    erasure_requested_at = models.DateTimeField(null=True, blank=True)
     created_by = models.ForeignKey(
         "self", on_delete=models.SET_NULL, null=True, blank=True, related_name="created_users"
     )
@@ -367,9 +345,7 @@ class User(AbstractBaseUser):
 
     @property
     def username(self):
-        """
-        Provides the email through Django integrations expecting a username property.
-        """
+        """Provides the email through Django integrations expecting a username property."""
         return self.email
 
     class Meta:
@@ -378,43 +354,31 @@ class User(AbstractBaseUser):
         verbose_name_plural = "Users"
 
     def __str__(self):
-        """
-        Formats this user's name and email for readable display.
-        """
+        """Formats this user's name and email for readable display."""
         return f"{self.first_name} {self.last_name} ({self.email})"
 
     @property
     def last_login_at(self):
-        """
-        Exposes Django's last_login value under the project's legacy property name.
-        """
+        """Exposes Django's last_login value under the project's legacy property name."""
         return self.last_login
 
     @last_login_at.setter
     def last_login_at(self, value):
-        """
-        Sets Django's last_login field through the legacy property name.
-        """
+        """Set Django's last_login field through the legacy property name."""
         self.last_login = value
 
     # Authorization runs through Kura's custom roles and permissions layer.
     # Standard Django model permissions default to False.
     def has_perm(self, perm, obj=None):
-        """
-        Denies Django model permissions for this custom user model.
-        """
+        """Denies Django model permissions for this custom user model."""
         return False
 
     def has_module_perms(self, app_label):
-        """
-        Denies Django module permissions for this custom user model.
-        """
+        """Denies Django module permissions for this custom user model."""
         return False
 
 
-# ==========================================
 # Departments & Roles & Permissions
-# ==========================================
 
 
 class Department(models.Model):
@@ -440,9 +404,7 @@ class Department(models.Model):
         db_table = "departments"
 
     def __str__(self):
-        """
-        Formats this model's identifying fields for readable display.
-        """
+        """Formats this model's identifying fields for readable display."""
         return f"{self.code} - {self.name}"
 
 
@@ -482,9 +444,7 @@ class Role(models.Model):
         db_table = "roles"
 
     def __str__(self):
-        """
-        Formats this model's identifying fields for readable display.
-        """
+        """Formats this model's identifying fields for readable display."""
         return self.name
 
 
@@ -506,9 +466,7 @@ class UserRole(models.Model):
         db_table = "user_roles"
 
     def __str__(self):
-        """
-        Formats this model's identifying fields for readable display.
-        """
+        """Formats this model's identifying fields for readable display."""
         return f"{self.user} - {self.role}"
 
 
@@ -529,9 +487,7 @@ class SystemPermission(models.Model):
         unique_together = (("action", "resource", "scope"),)
 
     def __str__(self):
-        """
-        Formats this model's identifying fields for readable display.
-        """
+        """Formats this model's identifying fields for readable display."""
         return f"{self.action}:{self.resource}:{self.scope}"
 
 
@@ -549,15 +505,11 @@ class RolePermission(models.Model):
         db_table = "role_permissions"
 
     def __str__(self):
-        """
-        Formats this model's identifying fields for readable display.
-        """
+        """Formats this model's identifying fields for readable display."""
         return f"{self.role} -> {self.permission}"
 
 
-# ==========================================
 # Profiles
-# ==========================================
 
 
 class StudentProfile(models.Model):
@@ -582,9 +534,7 @@ class StudentProfile(models.Model):
         db_table = "student_profiles"
 
     def __str__(self):
-        """
-        Formats this model's identifying fields for readable display.
-        """
+        """Formats this model's identifying fields for readable display."""
         return f"Student: {self.user} ({self.current_level})"
 
 
@@ -611,15 +561,11 @@ class StaffProfile(models.Model):
         db_table = "staff_profiles"
 
     def __str__(self):
-        """
-        Formats this model's identifying fields for readable display.
-        """
+        """Formats this model's identifying fields for readable display."""
         return f"Staff: {self.user} - {self.staff_title}"
 
 
-# ==========================================
 # Auth Tokens, Sessions & Login Tracking
-# ==========================================
 
 
 class PasswordResetToken(models.Model):
@@ -639,9 +585,7 @@ class PasswordResetToken(models.Model):
         db_table = "password_reset_tokens"
 
     def __str__(self):
-        """
-        Formats this model's identifying fields for readable display.
-        """
+        """Formats this model's identifying fields for readable display."""
         return f"ResetToken for {self.user} (Expires: {self.expires_at})"
 
 
@@ -664,43 +608,11 @@ class UserSession(models.Model):
         db_table = "user_sessions"
 
     def __str__(self):
-        """
-        Formats this model's identifying fields for readable display.
-        """
+        """Formats this model's identifying fields for readable display."""
         return f"Session {self.id} - {self.user}"
 
 
-class LoginAttempt(models.Model):
-    """
-    Authentication failures, client IP addresses, and lockout timestamps.
-    Django-axes uses this table to enforce progressive delays and block credential stuffing.
-    """
-
-    id = models.BigAutoField(primary_key=True)
-    user = models.ForeignKey(
-        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="login_attempts"
-    )
-    username_attempted = models.CharField(max_length=255)
-    ip_address = models.GenericIPAddressField()
-    user_agent = models.CharField(max_length=255, null=True, blank=True)
-    failed_count = models.IntegerField(default=1)
-    locked_until = models.DateTimeField(null=True, blank=True)
-    created_at = models.DateTimeField(auto_now_add=True)
-    updated_at = models.DateTimeField(auto_now=True)
-
-    class Meta:
-        db_table = "login_attempts"
-
-    def __str__(self):
-        """
-        Formats this model's identifying fields for readable display.
-        """
-        return f"Attempt by {self.username_attempted} from {self.ip_address} (Count: {self.failed_count})"
-
-
-# ==========================================
 # Courses, Staff & Grading Schemes
-# ==========================================
 
 
 class Course(models.Model):
@@ -738,9 +650,7 @@ class Course(models.Model):
         ]
 
     def __str__(self):
-        """
-        Formats this model's identifying fields for readable display.
-        """
+        """Formats this model's identifying fields for readable display."""
         return f"{self.code} - {self.title}"
 
 
@@ -767,9 +677,7 @@ class CourseStaff(models.Model):
         unique_together = (("course", "user"),)
 
     def __str__(self):
-        """
-        Formats this model's identifying fields for readable display.
-        """
+        """Formats this model's identifying fields for readable display."""
         return f"{self.user} as {self.staff_role} in {self.course}"
 
 
@@ -798,9 +706,7 @@ class CourseGradeScheme(models.Model):
         ]
 
     def __str__(self):
-        """
-        Formats this model's identifying fields for readable display.
-        """
+        """Formats this model's identifying fields for readable display."""
         return f"{self.course} - {self.component_type}: {self.weight_percentage}%"
 
 
@@ -836,15 +742,11 @@ class Enrollment(models.Model):
         ]
 
     def __str__(self):
-        """
-        Formats this model's identifying fields for readable display.
-        """
+        """Formats this model's identifying fields for readable display."""
         return f"{self.student} in {self.course} ({self.status})"
 
 
-# ==========================================
 # Modules, Sections, and Content Items
-# ==========================================
 
 
 class Module(models.Model):
@@ -867,9 +769,7 @@ class Module(models.Model):
         db_table = "modules"
 
     def __str__(self):
-        """
-        Formats this model's identifying fields for readable display.
-        """
+        """Formats this model's identifying fields for readable display."""
         return f"{self.course.code} - Module: {self.title}"
 
 
@@ -887,9 +787,7 @@ class ModuleTargetLevel(models.Model):
         db_table = "module_target_levels"
 
     def __str__(self):
-        """
-        Formats this model's identifying fields for readable display.
-        """
+        """Formats this model's identifying fields for readable display."""
         return f"{self.module.title} -> {self.target_level}"
 
 
@@ -910,9 +808,7 @@ class ModuleSection(models.Model):
         db_table = "module_sections"
 
     def __str__(self):
-        """
-        Formats this model's identifying fields for readable display.
-        """
+        """Formats this model's identifying fields for readable display."""
         return f"{self.module.title} - Section: {self.title} ({self.section_type})"
 
 
@@ -934,15 +830,11 @@ class SectionItem(models.Model):
         db_table = "section_items"
 
     def __str__(self):
-        """
-        Formats this model's identifying fields for readable display.
-        """
+        """Formats this model's identifying fields for readable display."""
         return f"{self.section.title} - Item: {self.title}"
 
 
-# ==========================================
 # File Storage (Metadata & Binaries)
-# ==========================================
 
 
 class StoredFile(models.Model):
@@ -974,9 +866,7 @@ class StoredFile(models.Model):
         ]
 
     def __str__(self):
-        """
-        Formats this model's identifying fields for readable display.
-        """
+        """Formats this model's identifying fields for readable display."""
         return f"{self.original_filename} ({self.size_bytes} bytes)"
 
 
@@ -990,14 +880,15 @@ class FileContent(models.Model):
         StoredFile, on_delete=models.CASCADE, primary_key=True, related_name="content", db_column="file_id"
     )
     content = models.BinaryField()
+    wrapped_key = models.TextField(blank=True, default="")
+    nonce = models.BinaryField(max_length=12, blank=True, default=b"")
+    encryption_version = models.PositiveSmallIntegerField(default=0)
 
     class Meta:
         db_table = "file_contents"
 
     def __str__(self):
-        """
-        Formats this model's identifying fields for readable display.
-        """
+        """Formats this model's identifying fields for readable display."""
         return f"Binary Content for {self.file_id}"
 
 
@@ -1037,9 +928,7 @@ class OutgoingEmail(models.Model):
         db_table = "outgoing_emails"
 
     def __str__(self):
-        """
-        Formats this model's identifying fields for readable display.
-        """
+        """Formats this model's identifying fields for readable display."""
         return f"{self.event_key} ({self.status})"
 
 
@@ -1075,9 +964,7 @@ class QuarantinedFile(models.Model):
         ]
 
     def __str__(self):
-        """
-        Formats this model's identifying fields for readable display.
-        """
+        """Formats this model's identifying fields for readable display."""
         return f"Quarantined {self.original_filename} ({self.detection})"
 
 
@@ -1098,15 +985,11 @@ class SectionItemFile(models.Model):
         db_table = "section_item_files"
 
     def __str__(self):
-        """
-        Formats this model's identifying fields for readable display.
-        """
+        """Formats this model's identifying fields for readable display."""
         return f"File {self.file_id} attached to SectionItem {self.section_item_id}"
 
 
-# ==========================================
 # Schedules & Attendance
-# ==========================================
 
 
 class Schedule(models.Model):
@@ -1141,9 +1024,7 @@ class Schedule(models.Model):
         ]
 
     def __str__(self):
-        """
-        Formats this model's identifying fields for readable display.
-        """
+        """Formats this model's identifying fields for readable display."""
         return f"{self.course.code} - {self.day} {self.start_time}-{self.end_time} at {self.location}"
 
 
@@ -1173,9 +1054,7 @@ class ModuleAttendanceSession(models.Model):
         db_table = "module_attendance_sessions"
 
     def __str__(self):
-        """
-        Formats this model's identifying fields for readable display.
-        """
+        """Formats this model's identifying fields for readable display."""
         return f"{self.title} - Active: {self.is_active}"
 
 
@@ -1209,21 +1088,21 @@ class AttendanceRecord(models.Model):
         constraints = [
             models.CheckConstraint(
                 condition=~models.Q(method=AttendanceMethod.MANUAL)
-                | (models.Q(recorded_by__isnull=False) & models.Q(override_reason__isnull=False)),
+                | (
+                    models.Q(recorded_by__isnull=False)
+                    & models.Q(override_reason__isnull=False)
+                    & ~models.Q(override_reason="")
+                ),
                 name="manual_attendance_requires_staff_and_reason",
             ),
         ]
 
     def __str__(self):
-        """
-        Formats this model's identifying fields for readable display.
-        """
+        """Formats this model's identifying fields for readable display."""
         return f"{self.student} - {self.session.title}: {self.status}"
 
 
-# ==========================================
 # Assessments, Answer Keys & Attempts
-# ==========================================
 
 
 class Assessment(models.Model):
@@ -1274,9 +1153,7 @@ class Assessment(models.Model):
         ]
 
     def __str__(self):
-        """
-        Formats this model's identifying fields for readable display.
-        """
+        """Formats this model's identifying fields for readable display."""
         return f"{self.title} ({self.component_type})"
 
 
@@ -1297,9 +1174,7 @@ class AssessmentFile(models.Model):
         db_table = "assessment_files"
 
     def __str__(self):
-        """
-        Formats this model's identifying fields for readable display.
-        """
+        """Formats this model's identifying fields for readable display."""
         return f"File {self.file_id} attached to Assessment {self.assessment_id}"
 
 
@@ -1322,9 +1197,7 @@ class ExamAnswerKey(models.Model):
         db_table = "exam_answer_keys"
 
     def __str__(self):
-        """
-        Formats this model's identifying fields for readable display.
-        """
+        """Formats this model's identifying fields for readable display."""
         return f"Answer Key for {self.assessment.title}"
 
 
@@ -1361,9 +1234,7 @@ class AssessmentAttempt(models.Model):
         ]
 
     def __str__(self):
-        """
-        Formats this model's identifying fields for readable display.
-        """
+        """Formats this model's identifying fields for readable display."""
         return f"{self.student} - {self.assessment.title} (Attempt #{self.attempt_no})"
 
 
@@ -1384,15 +1255,11 @@ class AttemptFile(models.Model):
         db_table = "attempt_files"
 
     def __str__(self):
-        """
-        Formats this model's identifying fields for readable display.
-        """
+        """Formats this model's identifying fields for readable display."""
         return f"File {self.file_id} attached to Attempt {self.attempt_id}"
 
 
-# ==========================================
 # Grades, Grade History, Appeals & Results
-# ==========================================
 
 
 class Grade(models.Model):
@@ -1409,7 +1276,8 @@ class Grade(models.Model):
         settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="graded_grades"
     )
     score = models.DecimalField(max_digits=6, decimal_places=2, validators=[MinValueValidator(0)])
-    # Written comments from the marker. Students see them only once the grade is released.
+    # Written comments from the marker.
+    # Students see them only once the grade is released.
     feedback = models.TextField(blank=True, default="")
     status = models.CharField(max_length=20, choices=GradeStatus.choices, default=GradeStatus.DRAFT)
     graded_at = models.DateTimeField(auto_now_add=True)
@@ -1432,9 +1300,7 @@ class Grade(models.Model):
         ]
 
     def __str__(self):
-        """
-        Formats this model's identifying fields for readable display.
-        """
+        """Formats this model's identifying fields for readable display."""
         return f"{self.student} - {self.assessment.title}: {self.score} ({self.status})"
 
 
@@ -1466,15 +1332,17 @@ class GradeHistory(models.Model):
         constraints = [
             models.CheckConstraint(
                 condition=~models.Q(old_status=GradeStatus.RELEASED)
-                | (models.Q(approved_by__isnull=False) & models.Q(reason__isnull=False)),
+                | (
+                    models.Q(approved_by__isnull=False)
+                    & models.Q(reason__isnull=False)
+                    & ~models.Q(reason="")
+                ),
                 name="released_grade_change_requires_approval_and_reason",
             ),
         ]
 
     def __str__(self):
-        """
-        Formats this model's identifying fields for readable display.
-        """
+        """Formats this model's identifying fields for readable display."""
         return f"History #{self.id} for Grade {self.grade_id} ({self.old_score} -> {self.new_score})"
 
 
@@ -1501,11 +1369,16 @@ class GradeAppeal(models.Model):
 
     class Meta:
         db_table = "grade_appeals"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["grade"],
+                condition=models.Q(status=AppealStatus.PENDING),
+                name="unique_pending_appeal_per_grade",
+            ),
+        ]
 
     def __str__(self):
-        """
-        Formats this model's identifying fields for readable display.
-        """
+        """Formats this model's identifying fields for readable display."""
         return f"Appeal on Grade {self.grade_id} ({self.status})"
 
 
@@ -1559,9 +1432,7 @@ class GradeChangeRequest(models.Model):
         ]
 
     def __str__(self):
-        """
-        Formats this model's identifying fields for readable display.
-        """
+        """Formats this model's identifying fields for readable display."""
         return f"Change request on Grade {self.grade_id}: {self.current_score} -> {self.proposed_score} ({self.status})"
 
 
@@ -1598,14 +1469,12 @@ class CourseResult(models.Model):
         ]
 
     def __str__(self):
-        """
-        Formats this model's identifying fields for readable display.
-        """
+        """Formats this model's identifying fields for readable display."""
         return f"{self.student} in {self.course}: {self.final_score} ({self.status})"
 
 
 class PasswordHistory(models.Model):
-    """Previous password hashes, used to block reuse of the last 5 passwords (AUTH-06)."""
+    """Previous password hashes, used to block reuse of recent passwords (AUTH-06)."""
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="password_history")
@@ -1615,3 +1484,105 @@ class PasswordHistory(models.Model):
     class Meta:
         db_table = "password_history"
         ordering = ["-created_at"]
+
+
+class SecurityPolicy(models.Model):
+    """Single-row configurable security policy edited by Admins with step-up MFA (O6)."""
+
+    id = models.PositiveSmallIntegerField(primary_key=True, default=1, editable=False)
+    min_password_length = models.PositiveSmallIntegerField(
+        default=12, validators=[MinValueValidator(12), MaxValueValidator(128)]
+    )
+    password_history_count = models.PositiveSmallIntegerField(
+        default=5, validators=[MinValueValidator(1), MaxValueValidator(24)]
+    )
+    axes_failure_limit = models.PositiveSmallIntegerField(
+        default=5, validators=[MinValueValidator(3), MaxValueValidator(20)]
+    )
+    axes_cooloff_hours = models.PositiveSmallIntegerField(
+        default=1, validators=[MinValueValidator(1), MaxValueValidator(24)]
+    )
+    session_idle_minutes = models.PositiveSmallIntegerField(
+        default=30, validators=[MinValueValidator(5), MaxValueValidator(240)]
+    )
+    session_absolute_hours = models.PositiveSmallIntegerField(
+        default=12, validators=[MinValueValidator(1), MaxValueValidator(72)]
+    )
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="updated_security_policies",
+    )
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "security_policies"
+        constraints = [
+            models.CheckConstraint(condition=models.Q(id=1), name="security_policy_singleton"),
+            models.CheckConstraint(
+                condition=models.Q(min_password_length__gte=12) & models.Q(min_password_length__lte=128),
+                name="security_policy_min_pw_bounds",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(password_history_count__gte=1) & models.Q(password_history_count__lte=24),
+                name="security_policy_pw_history_bounds",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(axes_failure_limit__gte=3) & models.Q(axes_failure_limit__lte=20),
+                name="security_policy_axes_limit_bounds",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(axes_cooloff_hours__gte=1) & models.Q(axes_cooloff_hours__lte=24),
+                name="security_policy_axes_cooloff_bounds",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(session_idle_minutes__gte=5) & models.Q(session_idle_minutes__lte=240),
+                name="security_policy_idle_bounds",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(session_absolute_hours__gte=1) & models.Q(session_absolute_hours__lte=72),
+                name="security_policy_absolute_bounds",
+            ),
+        ]
+
+    def __str__(self):
+        return "Active Security Policy"
+
+
+def get_security_policy():
+    """Return active SecurityPolicy values from the DB, falling back to settings defaults."""
+    min_pw = 12
+    for validator in getattr(settings, "AUTH_PASSWORD_VALIDATORS", []):
+        if validator["NAME"].endswith("MinimumLengthValidator"):
+            min_pw = validator.get("OPTIONS", {}).get("min_length", 12)
+
+    raw_limit = getattr(settings, "AXES_FAILURE_LIMIT", 5)
+    default_limit = raw_limit if isinstance(raw_limit, int) else 5
+
+    raw_cooloff = getattr(settings, "AXES_COOLOFF_TIME", 1)
+    default_cooloff = raw_cooloff if isinstance(raw_cooloff, int) else 1
+
+    defaults = {
+        "min_password_length": min_pw,
+        "password_history_count": getattr(settings, "PASSWORD_HISTORY_COUNT", 5),
+        "axes_failure_limit": default_limit,
+        "axes_cooloff_hours": default_cooloff,
+        "session_idle_minutes": max(1, getattr(settings, "SESSION_COOKIE_AGE", 1800) // 60),
+        "session_absolute_hours": getattr(settings, "SESSION_ABSOLUTE_HOURS", 12),
+    }
+    try:
+        row = SecurityPolicy.objects.filter(pk=1).first()
+    except DatabaseError:
+        return defaults
+    if row is None:
+        return defaults
+    return {
+        "min_password_length": row.min_password_length,
+        "password_history_count": row.password_history_count,
+        "axes_failure_limit": row.axes_failure_limit,
+        "axes_cooloff_hours": row.axes_cooloff_hours,
+        "session_idle_minutes": row.session_idle_minutes,
+        "session_absolute_hours": row.session_absolute_hours,
+    }

@@ -1,15 +1,10 @@
 #!/usr/bin/env bash
-# ==============================================================================
 # Kura LMS - Automated Encrypted Backup Script (pgBackRest)
-#
 # Creates AES-256 encrypted backups of PostgreSQL with continuous WAL archiving.
 # Can take full, differential, or incremental backups.
-#
 # Usage:
 #   ./backup.sh [full|diff|incr|info|check]
-#
 # Default: full
-# ==============================================================================
 
 set -euo pipefail
 
@@ -31,12 +26,19 @@ if [ ! -f "${KEY_FILE}" ]; then
     exit 1
 fi
 
+PGBACKREST_REPO1_CIPHER_PASS="$(tr -d '\r\n' < "${KEY_FILE}")"
+if [ -z "${PGBACKREST_REPO1_CIPHER_PASS}" ]; then
+    echo "[-] ERROR: Backup encryption key at ${KEY_FILE} is empty!" >&2
+    exit 1
+fi
+export PGBACKREST_REPO1_CIPHER_PASS
+
 # 2. Check if pgbackrest is installed
 if ! command -v pgbackrest &> /dev/null; then
     echo "[!] pgbackrest binary not found in current host PATH."
     echo "[*] If running within Docker Compose, execute via container:"
     echo "    docker compose exec db pgbackrest --stanza=${STANZA} --type=${BACKUP_TYPE} backup"
-    exit 0
+    exit 1
 fi
 
 # 3. Handle commands
@@ -67,4 +69,3 @@ case "${BACKUP_TYPE}" in
         exit 1
         ;;
 esac
-

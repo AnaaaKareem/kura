@@ -1,43 +1,56 @@
 import csv
+import base64
 import hashlib
+import hmac
 import html
 import io
 import ipaddress
 import json
 import logging
+import os
 import random
 import secrets
+import socket
+import ssl
+import struct
 import time
 import urllib.parse
+import urllib.request
 import uuid
 from base64 import b32encode
+from datetime import datetime, timedelta, timezone as datetime_timezone
 from decimal import Decimal
+import magic
 import nh3
 import qrcode
 import qrcode.image.svg
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth import authenticate, login, logout, update_session_auth_hash
-from django.contrib.auth.decorators import login_required
+from django.contrib.auth.decorators import login_not_required, login_required
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.cache import caches
 from django.core.paginator import Paginator
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import Avg, Count, Prefetch, Q, Value
 from django.db.models.functions import Concat
-from django.http import HttpResponse, HttpResponseForbidden, HttpResponseNotAllowed, JsonResponse
+from django.http import Http404, HttpResponse, HttpResponseNotAllowed, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
+from django.template import loader
 from django.urls import reverse
+from django.views.decorators.cache import never_cache
+from django.views.decorators.csrf import csrf_exempt
 from django.utils import timezone
 from django.utils.crypto import salted_hmac
-from django.utils.http import url_has_allowed_host_and_scheme
+from django.utils.http import content_disposition_header, url_has_allowed_host_and_scheme
 from django_otp.plugins.otp_static.models import StaticDevice, StaticToken
 from django_otp.oath import TOTP
 from django_otp.plugins.otp_totp.models import TOTPDevice
 from django_otp.util import random_hex
 from axes.handlers.proxy import AxesProxyHandler
 
-from .files import create_download_response, validate_and_save_upload
 from .forms import (
     AdminCourseForm,
     AdminCourseFilterForm,
@@ -77,12 +90,15 @@ from .forms import (
     PasswordChangeForm,
     PasswordResetConfirmForm,
     PasswordResetRequestForm,
+    PrivacyErasureForm,
     ScheduleFilterForm,
     ScheduleForm,
     ScannedPaperStaffUploadForm,
     SectionItemForm,
+    SecurityPolicyForm,
     StaffCreateForm,
     DepartmentForm,
+    DepartmentHeadAssignForm,
     BuildingForm,
     RoomForm,
     StudentCheckinForm,
@@ -96,7 +112,7 @@ from .forms import (
     validate_attempt_answers_json,
     validate_summary_score_json,
 )
-from .logging_utils import get_client_ip, log_invalid_form, log_security_event
+from .logging_utils import get_client_ip, hash_login_identifier, log_invalid_form, log_security_event
 from .models import (
     ALLOWED_UPLOAD_MIME_TYPES,
     MAX_UPLOAD_BYTES,
@@ -124,6 +140,7 @@ from .models import (
     Room,
     Enrollment,
     EnrollmentStatus,
+    FileContent,
     ExamAnswerKey,
     Grade,
     GradeAppeal,
@@ -141,12 +158,14 @@ from .models import (
     Schedule,
     SectionItem,
     SectionItemFile,
+    SecurityPolicy,
     StaffProfile,
     StoredFile,
     StudentProfile,
     User,
     UserRole,
     UserSession,
+    get_security_policy,
 )
 from .permissions import (
     FRESH_SECOND_FACTOR_SECONDS,
@@ -161,10 +180,500 @@ from .permissions import (
     is_department_head,
     is_enrolled,
     is_lead_instructor,
+    service_rls_context,
     student_can_see_module,
 )
 from .templatetags.markdown import render_markdown
-from .vault import decrypt_answer_key, decrypt_mfa_secret, encrypt_answer_key, encrypt_mfa_secret
+from .base import get_vault_client
+
+
+def nav_roles(request):
+    """Return the role names used to show the current user's navigation."""
+    if not hasattr(request, "user") or not request.user.is_authenticated:
+        return {"nav_roles": set()}
+    return {"nav_roles": set(request.user.user_roles.values_list("role__name", flat=True))}
+
+
+def check_breached_password(password):
+    """Reject breached passwords while sending only a five-character hash prefix."""
+    # SHA-1 is the lookup format required by the breach service, not a password hash for storage.
+    password_hash = hashlib.sha1(password.encode("utf-8"), usedforsecurity=False).hexdigest().upper()  # nosemgrep: python.lang.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1
+    request = urllib.request.Request(
+        f"https://api.pwnedpasswords.com/range/{password_hash[:5]}",
+        headers={"User-Agent": "Kura-LMS-BreachedPasswordValidator"},
+    )
+    try:
+        # Use public certificate authorities and the restricted proxy when configured.
+        if settings.BREACH_CHECK_CA_FILE:
+            tls_context = ssl.create_default_context(cafile=settings.BREACH_CHECK_CA_FILE)
+        else:
+            tls_context = ssl.create_default_context()
+        handlers = [urllib.request.HTTPSHandler(context=tls_context)]
+        if settings.BREACH_CHECK_PROXY_URL:
+            handlers.append(urllib.request.ProxyHandler({"https": settings.BREACH_CHECK_PROXY_URL}))
+        else:
+            handlers.append(urllib.request.ProxyHandler({}))
+        opener = urllib.request.build_opener(*handlers)
+        with opener.open(request, timeout=2.5) as response:
+            for line in response.read().decode("utf-8").splitlines():
+                if line.split(":", 1)[0].strip() == password_hash[5:]:
+                    raise ValidationError(
+                        "This password has appeared in a known data breach. Choose a different, unique password.",
+                        code="password_breached",
+                    )
+    except OSError as error:
+        # Preserve the existing fail-open behavior without logging a password or hash.
+        log_security_event(None, "auth.breach_check.unavailable", {"error_type": type(error).__name__}, level=logging.WARNING)
+
+
+def encrypt_mfa_secret(secret_plaintext):
+    """Encrypt an authenticator secret with Vault when enabled."""
+    if not secret_plaintext:
+        return None
+    if not getattr(settings, "VAULT_ENABLED", False):
+        return secret_plaintext
+    try:
+        client = get_vault_client()
+        response = client.secrets.transit.encrypt_data(
+            name=settings.VAULT_TRANSIT_KEY,
+            mount_point=settings.VAULT_TRANSIT_MOUNT,
+            plaintext=base64.b64encode(secret_plaintext.encode("utf-8")).decode("utf-8"),
+        )
+        return response["data"]["ciphertext"]
+    except Exception as error:
+        log_security_event(None, "vault.error", {"operation": "encrypt_mfa_secret"}, level=logging.ERROR)
+        raise ValidationError("MFA secret encryption failed. The security vault is unreachable.") from error
+
+
+def decrypt_mfa_secret(ciphertext):
+    """Decrypt a Vault-protected authenticator secret in memory."""
+    if not ciphertext:
+        return None
+    if not getattr(settings, "VAULT_ENABLED", False):
+        return ciphertext
+    if not ciphertext.startswith("vault:"):
+        log_security_event(None, "vault.error", {"operation": "decrypt_mfa_secret_invalid_ciphertext"}, level=logging.ERROR)
+        raise ValidationError("MFA secret is not encrypted.")
+    try:
+        client = get_vault_client()
+        response = client.secrets.transit.decrypt_data(
+            name=settings.VAULT_TRANSIT_KEY, mount_point=settings.VAULT_TRANSIT_MOUNT, ciphertext=ciphertext,
+        )
+        return base64.b64decode(response["data"]["plaintext"].encode("utf-8")).decode("utf-8")
+    except Exception as error:
+        log_security_event(None, "vault.error", {"operation": "decrypt_mfa_secret"}, level=logging.ERROR)
+        raise ValidationError("MFA secret decryption failed. The security vault is unreachable.") from error
+
+
+def encrypt_answer_key(answer_key_dict):
+    """Encrypt an exam answer key with Vault before saving it."""
+    if not getattr(settings, "VAULT_ENABLED", False):
+        return answer_key_dict
+    try:
+        client = get_vault_client()
+        plaintext = json.dumps(answer_key_dict, sort_keys=True).encode("utf-8")
+        response = client.secrets.transit.encrypt_data(
+            name=settings.VAULT_ANSWER_KEYS_KEY,
+            mount_point=settings.VAULT_TRANSIT_MOUNT,
+            plaintext=base64.b64encode(plaintext).decode("utf-8"),
+        )
+        return {"ciphertext": response["data"]["ciphertext"]}
+    except Exception as error:
+        log_security_event(None, "vault.error", {"operation": "encrypt_answer_key"}, level=logging.ERROR)
+        raise ValidationError("Answer key encryption failed. The security vault is unreachable.") from error
+
+
+def decrypt_answer_key(stored_json):
+    """Decrypt an exam answer key in memory and reject unencrypted keys."""
+    if not getattr(settings, "VAULT_ENABLED", False):
+        return stored_json
+    ciphertext = stored_json.get("ciphertext", "")
+    if not isinstance(ciphertext, str) or not ciphertext.startswith("vault:"):
+        log_security_event(None, "vault.error", {"operation": "decrypt_answer_key_not_encrypted"}, level=logging.ERROR)
+        raise ValidationError("Answer key is not encrypted.")
+    try:
+        client = get_vault_client()
+        response = client.secrets.transit.decrypt_data(
+            name=settings.VAULT_ANSWER_KEYS_KEY, mount_point=settings.VAULT_TRANSIT_MOUNT, ciphertext=ciphertext,
+        )
+        plaintext = base64.b64decode(response["data"]["plaintext"].encode("utf-8")).decode("utf-8")
+        return json.loads(plaintext)
+    except Exception as error:
+        log_security_event(None, "vault.error", {"operation": "decrypt_answer_key"}, level=logging.ERROR)
+        raise ValidationError("Answer key decryption failed. The security vault is unreachable.") from error
+
+def encrypt_file_content(content_bytes, stored_file_id):
+    """Encrypt a file with AES-GCM and wrap its data key with Vault."""
+    raw_bytes = bytes(content_bytes)
+    if not getattr(settings, "VAULT_ENABLED", False):
+        return {"content": raw_bytes, "wrapped_key": "", "nonce": b"", "encryption_version": 0}
+
+    # Bind the ciphertext to its file ID so it cannot be swapped between files.
+    data_key = AESGCM.generate_key(bit_length=256)
+    nonce = os.urandom(12)
+    ciphertext = AESGCM(data_key).encrypt(nonce, raw_bytes, str(stored_file_id).encode("utf-8"))
+    try:
+        client = get_vault_client()
+        response = client.secrets.transit.encrypt_data(
+            name=settings.VAULT_FILES_KEY,
+            mount_point=settings.VAULT_TRANSIT_MOUNT,
+            plaintext=base64.b64encode(data_key).decode("utf-8"),
+        )
+        wrapped_key = response["data"]["ciphertext"]
+    except Exception as error:
+        log_security_event(None, "vault.error", {"operation": "encrypt_file_content"}, level=logging.ERROR)
+        raise ValidationError("File encryption failed. The security vault is unreachable.") from error
+    return {"content": ciphertext, "wrapped_key": wrapped_key, "nonce": nonce, "encryption_version": 1}
+
+
+def decrypt_file_content(file_content):
+    """Unwrap the file key with Vault and authenticate the encrypted file."""
+    version = file_content.encryption_version
+    if not getattr(settings, "VAULT_ENABLED", False):
+        if version == 0:
+            return bytes(file_content.content)
+        log_security_event(None, "file.decrypt_failed", {"file_id": file_content.file_id, "reason": "vault_disabled"}, level=logging.ERROR)
+        raise ValidationError("Encrypted files cannot be read while Vault is disabled.")
+    if version == 0:
+        if getattr(settings, "ALLOW_LEGACY_UNENCRYPTED_FILE_READS", False):
+            return bytes(file_content.content)
+        log_security_event(None, "file.decrypt_failed", {"file_id": file_content.file_id, "reason": "unencrypted_legacy_file"}, level=logging.ERROR)
+        raise ValidationError("File decryption failed.")
+    if version != 1:
+        log_security_event(None, "file.decrypt_failed", {"file_id": file_content.file_id, "reason": "unsupported_version"}, level=logging.ERROR)
+        raise ValidationError("File decryption failed.")
+
+    wrapped_key = file_content.wrapped_key or ""
+    nonce = bytes(file_content.nonce)
+    if not wrapped_key.startswith("vault:") or len(nonce) != 12:
+        log_security_event(None, "file.decrypt_failed", {"file_id": file_content.file_id, "reason": "invalid_envelope"}, level=logging.ERROR)
+        raise ValidationError("File decryption failed.")
+    try:
+        client = get_vault_client()
+        response = client.secrets.transit.decrypt_data(
+            name=settings.VAULT_FILES_KEY, mount_point=settings.VAULT_TRANSIT_MOUNT, ciphertext=wrapped_key,
+        )
+        data_key = base64.b64decode(response["data"]["plaintext"].encode("utf-8"))
+    except Exception as error:
+        log_security_event(None, "file.decrypt_failed", {"file_id": file_content.file_id, "reason": "vault_unwrap_failed"}, level=logging.ERROR)
+        raise ValidationError("File decryption failed.") from error
+    try:
+        return AESGCM(data_key).decrypt(nonce, bytes(file_content.content), str(file_content.file_id).encode("utf-8"))
+    except (InvalidTag, ValueError, TypeError) as error:
+        log_security_event(None, "file.decrypt_failed", {"file_id": file_content.file_id, "reason": "gcm_auth_failed"}, level=logging.ERROR)
+        raise ValidationError("File decryption failed.") from error
+
+
+# Require matching MIME types and extensions so a PDF renamed to .html cannot pass as a web page.
+# Include Office and OpenDocument extensions under application/zip because libmagic can report them that way.
+ALLOWED_EXTENSIONS_BY_MIME = {
+    "application/pdf": {".pdf"},
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": {".docx"},
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": {".pptx"},
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": {".xlsx"},
+    "application/msword": {".doc", ".dot"},
+    "application/vnd.ms-powerpoint": {".ppt", ".pps"},
+    "application/vnd.ms-excel": {".xls"},
+    "application/vnd.oasis.opendocument.text": {".odt"},
+    "application/vnd.oasis.opendocument.presentation": {".odp"},
+    "application/vnd.oasis.opendocument.spreadsheet": {".ods"},
+    "image/png": {".png"},
+    "image/jpeg": {".jpg", ".jpeg"},
+    "image/gif": {".gif"},
+    "image/webp": {".webp"},
+    # Plain text is what libmagic reports for .txt, .md and sometimes .csv.
+    "text/plain": {".txt", ".csv", ".md"},
+    "text/csv": {".csv"},
+    "text/markdown": {".md"},
+    "video/mp4": {".mp4", ".m4v"},
+    "audio/mpeg": {".mp3"},
+    "application/zip": {".zip", ".docx", ".pptx", ".xlsx", ".odt", ".odp", ".ods"},
+}
+
+
+def sanitize_filename(filename):
+    """Strip directory traversal paths and leading/trailing whitespace from an uploaded filename.
+    Returns 'download' if the name becomes empty.
+    """
+    clean_name = filename.replace("\\", "/").split("/")[-1].strip()
+    return clean_name or "download"
+
+
+def scan_file_for_malware(content_bytes):
+    """Stream file bytes to ClamAV over a TCP socket before saving anything.
+    Raises ValidationError if malware is found or if the scanner is required but unreachable.
+    When ClamAV rejects the file, the error has code "malware" and carries what
+    ClamAV reported (params["detection"]), so validate_and_save_upload can quarantine it.
+    """
+    clamav_host = getattr(settings, "CLAMAV_HOST", "clamav")
+    clamav_port = getattr(settings, "CLAMAV_PORT", 3310)
+    scanner_is_required = getattr(settings, "CLAMAV_REQUIRED", not settings.DEBUG)
+    scanner_timeout = getattr(settings, "CLAMAV_TIMEOUT_SECONDS", 10)
+
+    clamav_socket = None
+    try:
+        # Open a TCP stream socket to the ClamAV daemon.
+        clamav_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        clamav_socket.settimeout(scanner_timeout)
+        clamav_socket.connect((clamav_host, clamav_port))
+
+        # Send the zINSTREAM command (null-terminated chunk format).
+        clamav_socket.sendall(b"zINSTREAM\x00")
+
+        # Stream the file content in chunks (64 KiB at a time).
+        # Each chunk starts with a 4-byte unsigned integer indicating the chunk size.
+        chunk_size = 64 * 1024
+        for offset in range(0, len(content_bytes), chunk_size):
+            chunk = content_bytes[offset : offset + chunk_size]
+            length_header = struct.pack("!I", len(chunk))
+            clamav_socket.sendall(length_header + chunk)
+
+        # Terminate the stream by sending a zero-length integer (0x00000000).
+        clamav_socket.sendall(struct.pack("!I", 0))
+
+        # Read the scan result response from ClamAV.
+        scanner_response = b""
+        while True:
+            chunk = clamav_socket.recv(4096)
+            if not chunk:
+                break
+            scanner_response += chunk
+            if b"\x00" in scanner_response or b"\n" in scanner_response:
+                break
+
+    except (OSError, socket.timeout) as error:
+        # In production (or when required), fail closed to keep the system safe.
+        if scanner_is_required:
+            log_security_event(None, "clamav.unavailable", {"error_type": type(error).__name__}, level=logging.ERROR)
+            raise ValidationError("Antivirus service is unavailable. Upload rejected for safety.")
+        # In development mode, allow the upload with a warning so offline development works.
+        log_security_event(None, "clamav.unavailable", {"error_type": type(error).__name__}, level=logging.ERROR)
+        return
+    finally:
+        # Always close the socket connection.
+        if clamav_socket:
+            try:
+                clamav_socket.close()
+            except OSError:
+                pass
+
+    # Convert the bytes response to text for inspection.
+    scanner_response_text = scanner_response.decode("utf-8", errors="replace").strip("\x00\r\n ")
+
+    # If ClamAV rejects the file, the response ends with "FOUND", for example "stream: Eicar-Test-Signature FOUND" or "stream: Heuristics.Encrypted.Zip FOUND".
+    # The words in between are the detection name; keep them for the quarantine record.
+    if scanner_response_text.endswith("FOUND"):
+        detection = scanner_response_text.removeprefix("stream:").removesuffix("FOUND").strip()
+        # The user only ever sees this generic message (never the detection name).
+        raise ValidationError(
+            "The uploaded file failed security scanning.",
+            code="malware",
+            params={"detection": detection[:255] or "unknown"},
+        )
+
+    # If ClamAV encountered an internal scanning error (e.g. stream size limit exceeded).
+    if "ERROR" in scanner_response_text:
+        log_security_event(None, "clamav.unavailable", {"error_type": "ScannerError"}, level=logging.ERROR)
+        if scanner_is_required:
+            raise ValidationError("Security scanner encountered an error. Upload rejected.")
+        return
+
+    # A closed connection or malformed reply is not a successful clean scan.
+    if not scanner_response.endswith((b"\x00", b"\n")) or scanner_response_text != "stream: OK":
+        log_security_event(None, "clamav.unavailable", {"error_type": "InvalidScannerResponse"}, level=logging.ERROR)
+        if scanner_is_required:
+            raise ValidationError("Security scanner encountered an error. Upload rejected.")
+
+
+def check_signature_age():
+    """Ask ClamAV how old its virus signatures are and log a warning when they
+    are more than 3 days old (signature updates are probably failing).
+    Kura policy: uploads continue with old signatures; this only warns.
+    Any problem talking to ClamAV here is ignored: the scan itself already
+    decides whether the scanner is usable.
+    """
+    clamav_socket = None
+    try:
+        # "zVERSION" answers e.g. "ClamAV 1.5.4/27812/Thu Nov  5 09:27:46 2026".
+        clamav_socket = socket.create_connection(
+            (getattr(settings, "CLAMAV_HOST", "clamav"), getattr(settings, "CLAMAV_PORT", 3310)),
+            timeout=getattr(settings, "CLAMAV_TIMEOUT_SECONDS", 10),
+        )
+        clamav_socket.sendall(b"zVERSION\x00")
+        version_reply = clamav_socket.recv(1024).decode("utf-8", errors="replace").strip("\x00\r\n ")
+    except OSError as error:
+        # Report an unavailable scanner without logging network details or user data.
+        log_security_event(None, "clamav.unavailable", {"error_type": type(error).__name__}, level=logging.ERROR)
+        return
+    finally:
+        if clamav_socket:
+            clamav_socket.close()
+
+    # The third part (after the second "/") is the date of the newest signatures.
+    reply_parts = version_reply.split("/")
+    if len(reply_parts) != 3:
+        log_security_event(None, "clamav.unavailable", {"error_type": "InvalidVersionResponse"}, level=logging.WARNING)
+        return
+    try:
+        signature_date = datetime.strptime(reply_parts[2].strip(), "%a %b %d %H:%M:%S %Y")
+    except ValueError:
+        log_security_event(None, "clamav.unavailable", {"error_type": "InvalidSignatureDate"}, level=logging.WARNING)
+        return
+
+    # ClamAV reports the date in UTC.
+    # Warn when it is more than 3 days old.
+    signature_age = datetime.now(datetime_timezone.utc).replace(tzinfo=None) - signature_date
+    if signature_age > timedelta(days=3):
+        log_security_event(None, "clamav.signatures_old", {"age_days": signature_age.days}, level=logging.WARNING)
+
+
+def validate_and_save_upload(uploaded_file, user, request=None, log_context=None):
+    """Validate file size (up to 25 MiB), checks bytes for malware with ClamAV,
+    detects real MIME type with python-magic, computes a SHA-256 digest,
+    and stores the metadata and binary content in PostgreSQL.
+    """
+    # Enforce file size limits: between 1 byte and 25 MiB.
+    file_size = uploaded_file.size
+    if file_size <= 0:
+        log_security_event(request, "file.upload_rejected", {"reason": "empty_file"}, level=logging.WARNING)
+        raise ValidationError("Uploaded file is empty.")
+    if file_size > MAX_UPLOAD_BYTES:
+        log_security_event(request, "file.upload_rejected", {"reason": "size_limit"}, level=logging.WARNING)
+        raise ValidationError(f"File size exceeds the maximum limit of {MAX_UPLOAD_BYTES // (1024 * 1024)} MiB.")
+
+    # Read binary content to detect real MIME type and compute hash.
+    content_bytes = uploaded_file.read()
+
+    # Scan binary content for malware with ClamAV before storing.
+    try:
+        scan_file_for_malware(content_bytes)
+    except ValidationError as error:
+        # Only a file ClamAV rejected is quarantined; scanner outages are not.
+        if error.code != "malware":
+            # Scanner failures also reject the upload, but are not malware quarantines.
+            log_security_event(request, "file.upload_rejected", {"reason": "scanner_unavailable"}, level=logging.WARNING)
+            raise
+        detection = error.params["detection"]
+        original_filename = sanitize_filename(uploaded_file.name)
+        content_sha256 = hashlib.sha256(content_bytes).hexdigest()
+
+        # Keep the rejected file for 7 days so an Admin can investigate.
+        # .using("quarantine") saves on a separate database connection that commits immediately, so the record survives even though the upload's own transaction is about to be rolled back (see config/settings.py).
+        QuarantinedFile.objects.using("quarantine").create(
+            uploaded_by_id=user.id,
+            original_filename=original_filename,
+            size_bytes=file_size,
+            sha256_hash=content_sha256,
+            detection=detection,
+            content=content_bytes,
+        )
+
+        # Log only safe file identifiers; omit original_filename to keep PII out of logs.
+        log_security_event(
+            request,
+            "file.quarantined",
+            {
+                "user_id": user.id,
+                "sha256": content_sha256,
+                "size": file_size,
+                "detection": detection[:500],
+            },
+            level=logging.WARNING,
+        )
+        raise
+
+    # Warn (but carry on) if ClamAV's virus signatures are out of date.
+    check_signature_age()
+
+    # Inspect the actual file bytes using python-magic (do not trust user extension).
+    detected_mime_type = magic.from_buffer(content_bytes, mime=True)
+
+    # Validate against allowed MIME types.
+    if detected_mime_type not in ALLOWED_UPLOAD_MIME_TYPES:
+        log_security_event(request, "file.upload_rejected", {"reason": "mime_type"}, level=logging.WARNING)
+        raise ValidationError(
+            "This file type isn't allowed. Allowed: PDF, Word, PowerPoint, Excel, "
+            "OpenDocument, CSV, text, Markdown, images (PNG, JPEG, GIF, WebP), MP4, MP3, ZIP."
+        )
+
+    # Calculate SHA-256 hash.
+    content_sha256 = hashlib.sha256(content_bytes).hexdigest()
+
+    # The extension must match the detected type, so a valid PDF named .html cannot be stored and later downloaded under a web-page extension (INP-01).
+    original_filename = sanitize_filename(uploaded_file.name)
+    extension = os.path.splitext(original_filename)[1].lower()
+    if extension not in ALLOWED_EXTENSIONS_BY_MIME.get(detected_mime_type, set()):
+        log_security_event(request, "file.upload_rejected", {"reason": "extension_mismatch"}, level=logging.WARNING)
+        raise ValidationError("The file extension does not match the detected file type.")
+
+    # Save metadata and encrypted file content atomically so Vault failure leaves no orphan row.
+    with transaction.atomic():
+        stored_file = StoredFile.objects.create(
+            uploaded_by=user,
+            original_filename=original_filename,
+            mime_type=detected_mime_type,
+            size_bytes=file_size,
+            sha256_hash=content_sha256,
+        )
+
+        encrypted = encrypt_file_content(content_bytes, stored_file.id)
+        FileContent.objects.create(
+            file=stored_file,
+            content=encrypted["content"],
+            wrapped_key=encrypted["wrapped_key"],
+            nonce=encrypted["nonce"],
+            encryption_version=encrypted["encryption_version"],
+        )
+
+    # Record safe metadata after both the file record and its content are stored.
+    upload_details = {
+        "file_id": stored_file.id,
+        "sha256": content_sha256,
+        "size": file_size,
+        "mime": detected_mime_type,
+    }
+    if log_context:
+        upload_details.update(log_context)
+    log_security_event(request, "file.uploaded", upload_details)
+
+    return stored_file
+
+
+def create_download_response(stored_file):
+    """Build an HTTP download response with forced attachment disposition,
+    MIME type, nosniff, and no-store caching headers after decrypting and re-verifying SHA-256.
+    """
+    # Decrypt FileContent in memory and fail closed with a generic error on crypto failure.
+    try:
+        binary_content = decrypt_file_content(stored_file.content)
+    except ValidationError:
+        return HttpResponse("File decryption failed.", status=500)
+
+    actual_sha256 = hashlib.sha256(binary_content).hexdigest()
+    if not hmac.compare_digest(actual_sha256, stored_file.sha256_hash):
+        log_security_event(
+            None,
+            "file.integrity_failed",
+            {"file_id": stored_file.id, "expected_sha256": stored_file.sha256_hash},
+            level=logging.ERROR,
+        )
+        return HttpResponse("File integrity verification failed.", status=500)
+
+    response = HttpResponse(binary_content, content_type=stored_file.mime_type)
+    safe_filename = sanitize_filename(stored_file.original_filename)
+
+    # Force browser download instead of inline execution.
+    # Django's helper quotes and escapes the name and adds filename*=UTF-8'' for non-ASCII names, so a stored filename containing a quote or semicolon cannot inject extra header parameters.
+    response["Content-Disposition"] = content_disposition_header(True, safe_filename)
+
+    # Prevent MIME confusion attacks.
+    response["X-Content-Type-Options"] = "nosniff"
+
+    # Ensure sensitive materials are not stored in shared caches.
+    response["Cache-Control"] = "no-store"
+
+    return response
+
 
 # Keep work-area links on the dashboard and only show areas for assigned roles.
 DASHBOARD_CARDS_BY_ROLE = {
@@ -184,8 +693,9 @@ DASHBOARD_CARDS_BY_ROLE = {
         },
         {
             "title": "Security log",
-            "description": "Open the private Grafana security and audit dashboards.",
-            "url": "http://kura-server.netbird.cloud:3000",
+            # Grafana listens only on the server's loopback address, so this link works only while the admin's SSH tunnel forwards localhost:3000.
+            "description": "Open the private Grafana dashboards (needs the SSH tunnel).",
+            "url": "http://localhost:3000",
             "external": True,
         },
     ],
@@ -229,16 +739,33 @@ DASHBOARD_CARDS_BY_ROLE = {
 }
 
 
+def get_axes_failure_limit(request=None, credentials=None):
+    """Return the live failed-login limit from SecurityPolicy for django-axes (O6)."""
+    return get_security_policy()["axes_failure_limit"]
+
+
+def get_axes_cooloff_timedelta(request=None):
+    """Return the live lockout cool-off duration from SecurityPolicy for django-axes (O6)."""
+    return timezone.timedelta(hours=get_security_policy()["axes_cooloff_hours"])
+
+
 def axes_lockout_callable(request, credentials=None):
+    """Called by django-axes when an IP or account exceeds failure limits.
+    Security: Returns a 429 response with Retry-After and generic messaging to prevent enumeration.
     """
-    Called by django-axes when an IP or account exceeds failure limits.
-    Security: Returns a 403 response with generic messaging to prevent enumeration.
-    """
-    # Axes returns this 403 directly, so log it here instead of relying on handler403.
+    # Axes returns this lockout response directly, so log it here instead of relying on handler403.
     log_security_event(request, "access.denied", {"reason": "axes_lockout"}, logging.WARNING)
-    return HttpResponseForbidden("Account temporarily locked due to repeated failures. Please try again later.")
+    cooloff_hours = get_security_policy()["axes_cooloff_hours"]
+    retry_after = int(cooloff_hours * 3600)
+    response = HttpResponse(
+        "Account temporarily locked due to repeated failures. Please try again later.",
+        status=429,
+    )
+    response["Retry-After"] = str(max(1, retry_after))
+    return response
 
 
+@login_not_required
 def permission_denied_view(request, exception):
     """Show a generic denial page and record the denied request.
 
@@ -251,6 +778,7 @@ def permission_denied_view(request, exception):
     return render(request, "403.html", status=403)
 
 
+@login_not_required
 def csrf_failure_view(request, reason=""):
     """Show a generic page when Django rejects a request's CSRF token.
 
@@ -261,14 +789,36 @@ def csrf_failure_view(request, reason=""):
     log_security_event(request, "access.csrf_failed", {"reason": str(reason)[:200]}, logging.WARNING)
     return render(request, "403.html", status=403)
 
-def queue_email(event_key, to_email, subject, body):
+
+@login_not_required
+def not_found_view(request, exception):
+    """Show a generic 404 page and record missing-object lookups for probing detection.
+
+    Who can reach it: Any visitor hitting an unknown route or missing scoped record.
+    Security: Logs the requested path and correlation ID without leaking object details.
     """
-    Puts one email in the outbox (OutgoingEmail) for send_queued_emails to send.
-    Used by the password reset and by every notification.
-    Security: event_key is unique in the database, so the same event (for
-    example "reminder-24h:<assessment>:<student>") is never emailed twice, even
-    if two requests or jobs try at the same moment. The subject is squeezed onto
-    one line, so text from a title can never add extra email headers.
+    log_security_event(request, "access.not_found", {}, logging.INFO)
+    return render(request, "404.html", status=404)
+
+
+@login_not_required
+def server_error_view(request):
+    """Show a generic 500 page and record unexpected server errors without touching the database.
+
+    Who can reach it: Any visitor whose request triggers an unhandled exception.
+    Security: Skips actor/database lookups and omits exception details from logs and HTML.
+    """
+    log_security_event(request, "server.error", {}, logging.ERROR, include_actor=False)
+    html_body = loader.get_template("500.html").render({})
+    return HttpResponse(html_body, status=500)
+
+def queue_email(event_key, to_email, subject, body):
+    """Queue a password-reset email or notification in OutgoingEmail.
+
+    send_queued_emails handles delivery. A unique event_key, such as
+    "reminder-24h:<assessment>:<student>", prevents duplicate rows even when
+    requests or jobs run concurrently. Keep the subject on one line so a
+    title cannot inject email headers.
     """
     # One line only, at most 200 characters.
     one_line_subject = " ".join(subject.split())[:200]
@@ -285,13 +835,12 @@ def queue_email(event_key, to_email, subject, body):
 
 
 def queue_assessment_notification(assessment, event_name, subject, opening_line):
-    """
-    Emails every actively enrolled student of the assessment's course about it.
-    Used for "new assessment" (create view and module made visible) and
-    "dates changed" (edit view).
-    Security: only when students can actually see the assessment (its section
-    and module are visible), never with scores or answers, and each student is
-    emailed at most once per event (event_key "<event_name>:<assessment>:<student>").
+    """Queue assessment notices for active students enrolled in its course.
+
+    Notify students when an assessment is created, its module becomes visible,
+    or its dates change. Require a visible section and module, and omit scores
+    and answers. The event_key "<event_name>:<assessment>:<student>" limits each
+    student to one email per event.
     """
     section = assessment.section
     module = section.module
@@ -301,8 +850,8 @@ def queue_assessment_notification(assessment, event_name, subject, opening_line)
     if not (section.is_visible and module.is_visible):
         return
 
-    # The same text for every student. The link uses the fixed SITE_URL, never
-    # the Host header of the request.
+    # The same text for every student.
+    # The link uses the fixed SITE_URL, never the Host header of the request.
     link = settings.SITE_URL + reverse("kura:assessment_detail", kwargs={"assessment_id": assessment.id})
     opens_text = timezone.localtime(assessment.opens_at).strftime("%d %b %Y, %H:%M")
     due_text = timezone.localtime(assessment.due_date).strftime("%d %b %Y, %H:%M")
@@ -330,25 +879,19 @@ def queue_assessment_notification(assessment, event_name, subject, opening_line)
 
 
 def verify_totp_code(device, user, code):
-    """
-    Checks a 6-digit authenticator-app code for one TOTP device.
-    Used in three places: the login MFA step, MFA setup and grade release.
-    Security:
-    - The real seed is read from User.mfa_secret and decrypted by Vault in
-      memory. TOTPDevice.key only holds a random placeholder, so the database
-      never contains a usable seed.
-    - Keeps django-otp's protections: throttling (a delay after wrong codes)
-      and replay protection (an accepted code cannot be used a second time).
-    - If Vault cannot be reached the code is refused (fail closed). Recovery
-      codes still work, because they do not need Vault (see hash_recovery_code).
+    """Check a 6-digit TOTP code for login, MFA setup or grade release.
+
+    Decrypt User.mfa_secret in memory through Vault; TOTPDevice.key holds a
+    random placeholder. Keep django-otp's delay after wrong guesses and its
+    protection against reusing accepted codes. Refuse the code if Vault is
+    unavailable; recovery codes work independently (see hash_recovery_code).
     """
     # django-otp throttling: after wrong codes, the user must wait before trying again.
     verify_allowed, _ = device.verify_is_allowed()
     if not verify_allowed:
         return False
 
-    # Ask Vault to decrypt the seed. A Vault failure is logged inside
-    # decrypt_mfa_secret and must not count as the user's mistake.
+    # decrypt_mfa_secret logs Vault failures; do not count them as wrong codes.
     try:
         seed_hex = decrypt_mfa_secret(user.mfa_secret)
     except ValidationError:
@@ -361,17 +904,14 @@ def verify_totp_code(device, user, code):
         device.throttle_increment(commit=True)
         return False
 
-    # Work out the expected code for the current 30-second window (and the
-    # allowed windows either side for clock drift) and compare. min_t is one
-    # past the last accepted window, so an old code cannot be replayed.
+    # Check the current 30-second window and allowed clock drift; min_t excludes previously accepted windows.
     totp = TOTP(bytes.fromhex(seed_hex), device.step, device.t0, device.digits, device.drift)
     totp.time = time.time()
     if not totp.verify(int(code), device.tolerance, device.last_t + 1):
         device.throttle_increment(commit=True)
         return False
 
-    # Correct code: remember this window (blocks replay), keep the clock drift,
-    # clear the wrong-code counter and record when the device was last used.
+    # Save the accepted window and drift, reset throttling and record the device's last use.
     device.last_t = totp.t()
     device.drift = totp.drift
     device.throttle_reset(commit=False)
@@ -381,43 +921,80 @@ def verify_totp_code(device, user, code):
 
 
 def hash_recovery_code(code):
-    """
-    Turns a recovery code into the value stored in StaticToken.token.
-    Used in three places: MFA setup (saving new codes), the login MFA step and
-    grade release (checking a typed code).
-    Security:
-    - The database never holds the codes themselves, only this keyed hash
-      (HMAC-SHA256 with Django's SECRET_KEY). A plain SHA-256 would not be
-      enough: codes are only 8 hex characters (about 4 billion options), so
-      someone with a copy of the database could try them all in seconds.
-      Without SECRET_KEY they cannot even start.
-    - It does not need Vault, so recovery codes still work when Vault is down
-      (that is what they are for).
-    - Changing SECRET_KEY makes every saved recovery code stop working; users
-      then create new codes on the MFA setup page.
+    """Hash a recovery code for storage in StaticToken.token.
+
+    MFA setup saves these hashes; login and grade release compare typed codes
+    against them. HMAC-SHA256 uses Django's SECRET_KEY to prevent testing the
+    roughly 4 billion possible 8-character hex codes against a stolen database.
+    Plain SHA-256 would allow those guesses without a secret.
+
+    Recovery codes work without Vault. Changing SECRET_KEY invalidates saved
+    codes, so users must generate replacements on the MFA setup page.
     """
     # Ignore spaces and letter case, so "abcd 1234" matches the code shown as "ABCD1234".
     normalized_code = code.replace(" ", "").upper()
 
-    # Django's salted_hmac computes HMAC-SHA256 with SECRET_KEY. The first
-    # argument (the "salt") keeps this hash different from Django's other uses
-    # of SECRET_KEY, such as session and password-reset signatures.
+    # Django's salted_hmac computes HMAC-SHA256 with SECRET_KEY.
+    # The first argument (the "salt") keeps this hash different from Django's other uses of SECRET_KEY, such as session and password-reset signatures.
     full_hash = salted_hmac("kura.recovery_code", normalized_code, algorithm="sha256").hexdigest()
 
-    # StaticToken.token holds at most 16 characters, so keep the first 16 hex
-    # characters (64 bits): far more than enough to tell 10 codes apart.
+    # StaticToken.token holds at most 16 characters, so keep the first 16 hex characters (64 bits): far more than enough to tell 10 codes apart.
     return full_hash[:16]
 
 
+def hash_attendance_passcode(code):
+    """Return a keyed HMAC-SHA256 digest for a short attendance check-in passcode."""
+    return salted_hmac(
+        "kura.attendance.passcode",
+        (code or "").strip().upper(),
+        algorithm="sha256",
+    ).hexdigest()
+
+
+def hash_proctor_code(code):
+    """Return a version-prefixed 64-character keyed HMAC-SHA256 digest for a proctor code."""
+    digest = salted_hmac(
+        "kura.assessment.proctor_code",
+        (code or "").strip(),
+        algorithm="sha256",
+    ).hexdigest()
+    return "v2:" + digest[:61]
+
+
+def is_legacy_proctor_code_hash(stored_hash):
+    """Return True if a stored proctor code hash uses the legacy unsalted SHA-256 format."""
+    return bool(stored_hash) and not str(stored_hash).startswith("v2:")
+
+
+PRE_MFA_WINDOW_SECONDS = 300
+
+
+def has_valid_pre_mfa_window(request):
+    """Return True if step-1 password authentication happened within the last 5 minutes."""
+    started_at = request.session.get("pre_mfa_started_at")
+    if started_at is None:
+        return False
+    try:
+        age = timezone.now().timestamp() - float(started_at)
+    except (ValueError, TypeError):
+        return False
+    return age <= PRE_MFA_WINDOW_SECONDS
+
+
+def hash_session_token(session_key):
+    """Return a 64-hex keyed HMAC-SHA256 digest binding UserSession to a Django session key."""
+    return salted_hmac("kura.user_session_token", str(session_key), algorithm="sha256").hexdigest()
+
+
 # ACL-06: concurrent sessions are allowed by owner decision; users can see and revoke them at account/sessions/
-def create_user_session(request, user):
-    """
-    Creates a new tracked UserSession record for an authenticated user.
+def create_user_session(request, user, method="password"):
+    """Create a new tracked UserSession record for an authenticated user.
     Records client IP address, browser user-agent, and the absolute expiry (ACL-07).
     """
-    # Generate random bytes for the session bearer token hash.
-    raw_token = secrets.token_hex(32)
-    token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+    # Ensure Django has issued a session key and bind session_token_hash to it (W7).
+    if not request.session.session_key:
+        request.session.save()
+    token_hash = hash_session_token(request.session.session_key)
 
     # Read the real visitor's IP address (not the WAF's).
     ip_address = get_client_ip(request)
@@ -425,8 +1002,8 @@ def create_user_session(request, user):
     # Read the client browser user agent string.
     user_agent = request.META.get("HTTP_USER_AGENT", "")[:255]
 
-    # Set absolute session expiry from SESSION_ABSOLUTE_HOURS (ACL-07).
-    expires_at = timezone.now() + timezone.timedelta(hours=settings.SESSION_ABSOLUTE_HOURS)
+    # Set absolute session expiry from active SecurityPolicy (ACL-07, O6).
+    expires_at = timezone.now() + timezone.timedelta(hours=get_security_policy()["session_absolute_hours"])
 
     # Save session record to the database.
     user_session = UserSession.objects.create(
@@ -437,18 +1014,24 @@ def create_user_session(request, user):
         expires_at=expires_at,
     )
 
-    # Store session id in the Django request session.
+    # Store session id in the Django request session and emit session lifecycle event.
     request.session["user_session_id"] = str(user_session.id)
+    log_security_event(
+        request,
+        "session.created",
+        {"session_id": user_session.id, "method": method},
+    )
     return user_session
 
 
+@login_not_required
+@never_cache
 def login_view(request):
-    """
-    Authenticates users using email and password.
+    """Authenticate users using email and password.
     Who can use it: Public unauthenticated users.
     Security: Generic error messages, brute-force tracking via axes,
     lockout checks on locked_until and is_active, and redirect to MFA.
-"""
+    """
     # Redirect already-logged-in users straight to the dashboard.
     if request.user.is_authenticated:
         return redirect("kura:home")
@@ -463,11 +1046,9 @@ def login_view(request):
             # Authenticate credentials against configured backends and axes.
             user = authenticate(request, email=email, password=password)
 
-            # AUTH-01 / AUTH-04: every failed sign-in gets the same message and
-            # costs the same work. Kura does not check the password a second
-            # time to explain a lock or deactivation, because that told an
-            # attacker the password was right and made known emails slower to
-            # answer than unknown ones. The real reason goes to the log only.
+            # AUTH-01 / AUTH-04: every failed sign-in gets the same message and costs the same work.
+            # Kura does not check the password a second time to explain a lock or deactivation, because that told an attacker the password was right and made known emails slower to answer than unknown ones.
+            # The real reason goes to the log only.
             if user is None:
                 reason = "bad_credentials"
                 known_user = User.objects.filter(email__iexact=email).first()
@@ -480,37 +1061,38 @@ def login_view(request):
                 log_security_event(
                     request,
                     "auth.login.failed",
-                    {"login_identifier": email[:254], "reason": reason},
+                    {"login_identifier_hash": hash_login_identifier(email), "reason": reason},
                     logging.WARNING,
                 )
                 messages.error(request, "Invalid email or password.")
-                return render(request, "kura/accounts/login.html", {"form": form})
+                return render(request, "kura/accounts/login.html", {"form": form}, status=400)
 
-            # Catch an account status change that happened just after
-            # authentication. Same generic message as above.
+            # Catch an account status change that happened just after authentication.
+            # Same generic message as above.
             locked_now = user.locked_until and user.locked_until > timezone.now()
             if not user.is_active or locked_now:
                 log_security_event(
                     request,
                     "auth.login.failed",
-                    {"login_identifier": email[:254], "reason": "status_changed"},
+                    {"login_identifier_hash": hash_login_identifier(email), "reason": "status_changed"},
                     logging.WARNING,
                 )
                 messages.error(request, "Invalid email or password.")
-                return render(request, "kura/accounts/login.html", {"form": form})
+                return render(request, "kura/accounts/login.html", {"form": form}, status=400)
 
             log_security_event(request, "auth.login.password_ok", {"user_id": user.id})
 
-            # If user has MFA enabled, require second factor verification.
+            # If user has MFA enabled, require second factor verification within 5 minutes.
             if user.mfa_enabled:
                 request.session["pre_mfa_user_id"] = str(user.id)
+                request.session["pre_mfa_started_at"] = timezone.now().timestamp()
                 return redirect("kura:mfa_verify")
 
             # Complete login for users without MFA configured yet.
             login(request, user)
             user.last_login = timezone.now()
             user.save(update_fields=["last_login"])
-            create_user_session(request, user)
+            create_user_session(request, user, method="password")
 
             # Force first-login password change if required.
             if user.must_change_password:
@@ -519,19 +1101,38 @@ def login_view(request):
             # Direct new users to set up mandatory MFA.
             return redirect("kura:mfa_setup")
 
-    return render(request, "kura/accounts/login.html", {"form": form})
+        log_invalid_form(request, form)
+
+    return render(
+        request,
+        "kura/accounts/login.html",
+        {"form": form},
+        status=400 if request.method == "POST" else 200,
+    )
 
 
+@login_not_required
+@never_cache
 def mfa_verify_view(request):
-    """
-    Verifies the TOTP code, backup code, or WebAuthn/FIDO2 Passkey during two-factor login.
+    """Verify the TOTP code, backup code, or WebAuthn/FIDO2 Passkey during two-factor login.
     Who can use it: Users who successfully passed password authentication.
     Security: Validates one-time code or WebAuthn assertion challenge against enrolled credentials.
     Recovery codes are compared by keyed hash and deleted after one use.
-"""
-    # Retrieve user ID stored during step 1 authentication.
+    """
+    # Retrieve user ID stored during step 1 authentication and verify 5-minute window.
     user_id = request.session.get("pre_mfa_user_id")
-    if not user_id:
+    if not user_id or not has_valid_pre_mfa_window(request):
+        if user_id:
+            log_security_event(
+                request,
+                "auth.mfa.failed",
+                {"method_tried": "totp_or_recovery_code", "reason": "expired"},
+                logging.WARNING,
+            )
+            messages.error(request, "Verification timed out. Please sign in again.")
+        request.session.pop("pre_mfa_user_id", None)
+        request.session.pop("pre_mfa_started_at", None)
+        request.session.pop("base_username", None)
         return redirect("kura:login")
 
     user = get_object_or_404(User, id=user_id)
@@ -558,9 +1159,7 @@ def mfa_verify_view(request):
         # Check static recovery backup codes if TOTP did not match.
         if not verified:
             verification_method = "recovery_code"
-            # Codes are saved only as keyed hashes, so hash the typed code and look
-            # for that. django-otp's verify_token still deletes the used code (single
-            # use) and slows down repeated wrong guesses (throttling).
+            # Codes are saved only as keyed hashes, so hash the typed code and look for that. django-otp's verify_token still deletes the used code (single use) and slows down repeated wrong guesses (throttling).
             code_hash = hash_recovery_code(code)
             for static_device in StaticDevice.objects.filter(user=user, confirmed=True):
                 if static_device.verify_token(code_hash):
@@ -576,16 +1175,22 @@ def mfa_verify_view(request):
                 logging.WARNING,
             )
             messages.error(request, "Invalid security code.")
-            return render(request, "kura/accounts/mfa_verify.html", {"form": form, "has_passkeys": has_passkeys})
+            return render(
+                request,
+                "kura/accounts/mfa_verify.html",
+                {"form": form, "has_passkeys": has_passkeys},
+                status=400,
+            )
 
         # Complete login and clean up pre-mfa session marker.
         log_security_event(request, "auth.mfa.ok", {"method": verification_method})
         request.session.pop("pre_mfa_user_id", None)
+        request.session.pop("pre_mfa_started_at", None)
         request.session.pop("base_username", None)
         login(request, user, backend="kura.backends.KuraAuthBackend")
         user.last_login = timezone.now()
         user.save(update_fields=["last_login"])
-        create_user_session(request, user)
+        create_user_session(request, user, method=verification_method)
 
         # Handle first-login password rotation if needed.
         if user.must_change_password:
@@ -593,12 +1198,20 @@ def mfa_verify_view(request):
 
         return redirect("kura:home")
 
-    return render(request, "kura/accounts/mfa_verify.html", {"form": form, "has_passkeys": has_passkeys})
+    if request.method == "POST":
+        log_invalid_form(request, form)
+
+    return render(
+        request,
+        "kura/accounts/mfa_verify.html",
+        {"form": form, "has_passkeys": has_passkeys},
+        status=400 if request.method == "POST" else 200,
+    )
 
 
+@login_not_required
 def mfa_login_callback(request, username):
-    """
-    Callback executed by django-mfa2 upon successful FIDO2 / Passkey authentication.
+    """Callback executed by django-mfa2 upon successful FIDO2 / Passkey authentication.
     Who can use it: System internal auth callback.
     Security: Establishes session for the authenticated user and cleans up pre-mfa markers.
     Refuses the login unless the passkey belongs to the same user who passed the
@@ -606,13 +1219,12 @@ def mfa_login_callback(request, username):
     """
     user = get_object_or_404(User, email=username)
 
-    # django-mfa2 works out the user from the passkey itself, and its sign-in
-    # endpoints are public. Without this check a passkey alone could sign in
-    # (skipping the password step), or sign in as a different user than the one
-    # who typed their password. The spec requires password plus second factor.
+    # django-mfa2 works out the user from the passkey itself, and its sign-in endpoints are public.
+    # Without this check a passkey alone could sign in (skipping the password step), or sign in as a different user than the one who typed their password.
+    # The spec requires password plus second factor.
     pre_mfa_user_id = request.session.get("pre_mfa_user_id")
     locked = user.locked_until and user.locked_until > timezone.now()
-    if pre_mfa_user_id != str(user.id) or not user.is_active or locked:
+    if pre_mfa_user_id != str(user.id) or not has_valid_pre_mfa_window(request) or not user.is_active or locked:
         log_security_event(
             request,
             "auth.mfa.failed",
@@ -620,6 +1232,7 @@ def mfa_login_callback(request, username):
             level=logging.WARNING,
         )
         request.session.pop("pre_mfa_user_id", None)
+        request.session.pop("pre_mfa_started_at", None)
         request.session.pop("base_username", None)
         messages.error(request, "Sign-in failed. Please start again.")
         return redirect("kura:login")
@@ -627,9 +1240,10 @@ def mfa_login_callback(request, username):
     login(request, user, backend="kura.backends.KuraAuthBackend")
     user.last_login = timezone.now()
     user.save(update_fields=["last_login"])
-    create_user_session(request, user)
+    create_user_session(request, user, method="passkey")
 
     request.session.pop("pre_mfa_user_id", None)
+    request.session.pop("pre_mfa_started_at", None)
     request.session.pop("base_username", None)
 
     log_security_event(request, "auth.mfa.ok", {"method": "passkey"})
@@ -641,8 +1255,7 @@ def mfa_login_callback(request, username):
 
 
 def redirect_to_reauth(request, next_url):
-    """
-    Sends the user to the "confirm your identity" page, then back to next_url.
+    """Send the user to the "confirm your identity" page, then back to next_url.
     Used by every view that needs a fresh second factor (AUTH-02, ACL-05).
     """
     messages.info(request, "Confirm your identity to continue.")
@@ -651,8 +1264,7 @@ def redirect_to_reauth(request, next_url):
 
 @login_required
 def mfa_reauth_view(request):
-    """
-    Asks a signed-in user for a fresh authenticator or recovery code before a
+    """Ask a signed-in user for a fresh authenticator or recovery code before a
     sensitive action, then sends them back to the page they came from.
     Who can use it: Any authenticated user.
     Security: POST with CSRF; the code is checked by verify_second_factor; the
@@ -674,17 +1286,21 @@ def mfa_reauth_view(request):
         log_security_event(request, "auth.mfa.reauth_failed", {}, level=logging.WARNING)
         messages.error(request, "Invalid security code. Please try again.")
 
-    return render(request, "kura/accounts/mfa_reauth.html", {"form": form, "next_url": next_url})
+    return render(
+        request,
+        "kura/accounts/mfa_reauth.html",
+        {"form": form, "next_url": next_url},
+        status=400 if request.method == "POST" else 200,
+    )
 
 
 @login_required
 def passkey_manage_view(request):
-    """
-    Displays the user's enrolled WebAuthn / FIDO2 passkeys and allows enrolling new ones.
+    """Show the user's WebAuthn / FIDO2 passkeys and allow new enrollments.
     Who can use it: Any authenticated user.
     Security: Strictly filters User_Keys by request.user.email. Requires a fresh
     second factor (AUTH-02), because adding a passkey gives a new way to sign in.
-"""
+    """
     if not has_fresh_second_factor(request):
         return redirect_to_reauth(request, reverse("kura:passkey_manage"))
 
@@ -694,48 +1310,84 @@ def passkey_manage_view(request):
     return render(request, "kura/accounts/passkeys.html", {"keys": keys})
 
 
-@login_required
-def passkey_register_complete_view(request):
-    """
-    Finishes adding a new passkey, then records it in the security log.
-    Who can use it: Any authenticated user adding a passkey to their own account.
-    Security: all the real checks (the FIDO2 challenge kept in the session and
-    the authenticator's signature) are done by django-mfa2's own
-    FIDO2.complete_reg, which this view simply calls. The library has no hook
-    for "a key was added", so this wrapper sits on the same URL to add the
-    auth.passkey.added audit event when the library reports success.
-    """
-    from mfa import FIDO2
-    from mfa.models import User_Keys
+def normalize_fido2_response(response, generic_error_message):
+    """Normalize django-mfa2 JSON error status codes and strip raw exception text."""
+    if response is None:
+        return JsonResponse({"status": "ERR", "message": generic_error_message}, status=500)
 
-    # AUTH-02: the passkeys page already asked for a fresh second factor;
-    # check again here because this address can be called directly.
-    if not has_fresh_second_factor(request):
-        return JsonResponse({"status": "ERR", "message": "Confirm your identity first."}, status=403)
+    content_type = response.get("Content-Type", "")
+    if "application/json" not in content_type.lower():
+        return response
 
-    # Let django-mfa2 verify and save the new key exactly as before.
-    response = FIDO2.complete_reg(request)
+    try:
+        body = json.loads(response.content)
+    except (ValueError, TypeError):
+        return JsonResponse({"status": "ERR", "message": generic_error_message}, status=500)
 
-    # The library answers with JSON: "OK" (or "RECOVERY") means the key was saved.
-    result = json.loads(response.content)
-    if result.get("status") in ("OK", "RECOVERY"):
-        newest_key = (
-            User_Keys.objects.filter(username=request.user.username, key_type="FIDO2").order_by("-id").first()
-        )
-        key_id = "-"
-        if newest_key:
-            key_id = newest_key.id
-        log_security_event(request, "auth.passkey.added", {"key_id": key_id})
+    if not isinstance(body, dict):
+        return response
+
+    if body.get("status") == "ERR":
+        status_code = 400 if response.status_code in (200, 400) else 500
+        return JsonResponse({"status": "ERR", "message": generic_error_message}, status=status_code)
+
     return response
 
 
 @login_required
-def passkey_delete_view(request, key_id):
+def passkey_register_complete_view(request):
+    """Finish adding a new passkey, then record it in the security log.
+    Who can use it: Any authenticated user adding a passkey to their own account.
+    Security: all the real checks (the FIDO2 challenge kept in the session and
+    the authenticator's signature) are done by django-mfa2's own
+    FIDO2.complete_reg, which this view simply calls. Returns 400/500 on ERR
+    without leaking raw exception details.
     """
-    Deletes an enrolled passkey (FIDO2 / WebAuthn key).
+    from mfa import FIDO2
+    from mfa.models import User_Keys
+
+    # AUTH-02: the passkeys page already asked for a fresh second factor; check again here because this address can be called directly.
+    if not has_fresh_second_factor(request):
+        return JsonResponse({"status": "ERR", "message": "Confirm your identity first."}, status=403)
+
+    # Let django-mfa2 verify and save the new key, then normalize status codes and errors.
+    response = FIDO2.complete_reg(request)
+    normalized = normalize_fido2_response(response, "Passkey registration failed. Please try again.")
+
+    if "application/json" in normalized.get("Content-Type", "").lower():
+        try:
+            body = json.loads(normalized.content)
+        except (ValueError, TypeError):
+            body = {}
+        if isinstance(body, dict) and body.get("status") in ("OK", "RECOVERY"):
+            newest_key = (
+                User_Keys.objects.filter(username=request.user.username, key_type="FIDO2").order_by("-id").first()
+            )
+            key_id = newest_key.id if newest_key else "-"
+            log_security_event(request, "auth.passkey.added", {"key_id": key_id})
+    return normalized
+
+
+@login_not_required
+@csrf_exempt
+def passkey_auth_complete_view(request):
+    """Complete FIDO2 / WebAuthn passkey authentication through django-mfa2.
+    Who can use it: Users completing step 2 passkey login.
+    Security: Kept csrf_exempt to match django-mfa2's JS; normalizes None/ERR
+    responses to 400 or 500 JSON without exposing exception text.
+    """
+    from mfa import FIDO2
+
+    response = FIDO2.authenticate_complete(request)
+    return normalize_fido2_response(response, "Sign-in failed. Please start again.")
+
+
+@login_required
+def passkey_delete_view(request, key_id):
+    """Delete an enrolled passkey (FIDO2 / WebAuthn key).
     Who can use it: The owner of the passkey.
     Security: Checks key belongs to request.user.email, POST only with CSRF.
-"""
+    """
     if request.method != "POST":
         return HttpResponseNotAllowed(["POST"])
 
@@ -754,11 +1406,10 @@ def passkey_delete_view(request, key_id):
 
 @login_required
 def logout_view(request):
-    """
-    Logs out the user and revokes their active session record.
+    """Log out the user and revoke their active session record.
     Who can use it: Authenticated users.
     Security: POST only with CSRF token to prevent forced logout attacks.
-"""
+    """
     if request.method != "POST":
         return HttpResponseNotAllowed(["POST"])
 
@@ -781,7 +1432,7 @@ def logout_view(request):
 
 
 def paginate_queryset(request, queryset, per_page=25):
-    """Paginates a queryset and preserves active GET filters without the page param."""
+    """Paginate a queryset and preserve active GET filters without the page parameter."""
     paginator = Paginator(queryset, per_page)
     page_obj = paginator.get_page(request.GET.get("page"))
     params = request.GET.copy()
@@ -902,8 +1553,7 @@ def build_dashboard_attention(user, role_names, head_departments):
 
 @login_required
 def home_view(request):
-    """
-    Main dashboard displaying the work areas available to the user's roles.
+    """Main dashboard displaying the work areas available to the user's roles.
     Who can use it: All authenticated users.
     Security: Requires login and active MFA.
     """
@@ -973,9 +1623,7 @@ def home_view(request):
 
 
 def dashboard_home_data(user, role_names, head_departments):
-    """
-    Builds dashboard summaries and recent activity allowed for the user's roles.
-    """
+    """Build dashboard summaries and recent activity allowed for the user's roles."""
     now = timezone.now()
     activity = []
     summaries = []
@@ -1249,16 +1897,12 @@ def dashboard_home_data(user, role_names, head_departments):
 
 
 def add_dashboard_activity(activity, label, happened_at):
-    """
-    Adds a short activity label without including sensitive record details.
-    """
+    """Add a short activity label without including sensitive record details."""
     activity.append({"label": label, "date": happened_at})
 
 
 def count_upcoming_classes(course_ids, now):
-    """
-    Counts course meetings scheduled to occur in the next seven days.
-    """
+    """Counts course meetings scheduled to occur in the next seven days."""
     today = timezone.localdate(now)
     last_day = today + timezone.timedelta(days=7)
     weekday_names = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
@@ -1286,12 +1930,18 @@ def count_upcoming_classes(course_ids, now):
 
 @login_required
 def password_change_view(request):
-    """
-    Allows a user to rotate their password.
+    """Allow a user to rotate their password.
     Who can use it: All authenticated users (mandatory on first login).
     Security: Validates current password, checks minimum 12 chars and breaches.
-"""
+    """
     form = PasswordChangeForm(request.user, request.POST or None, request=request)
+
+    # Check the chosen password before changing the account or its sessions.
+    if request.method == "POST" and form.is_valid():
+        try:
+            check_breached_password(form.cleaned_data["new_password"])
+        except ValidationError as error:
+            form.add_error("new_password", error)
 
     if request.method == "POST" and form.is_valid():
         new_password = form.cleaned_data["new_password"]
@@ -1300,10 +1950,11 @@ def password_change_view(request):
         with transaction.atomic():
             if request.user.password:
                 PasswordHistory.objects.create(user=request.user, password_hash=request.user.password)
+                history_limit = get_security_policy()["password_history_count"]
                 keep_ids = list(
                     PasswordHistory.objects.filter(user=request.user)
                     .order_by("-created_at", "-id")
-                    .values_list("id", flat=True)[: settings.PASSWORD_HISTORY_COUNT]
+                    .values_list("id", flat=True)[:history_limit]
                 )
                 PasswordHistory.objects.filter(user=request.user).exclude(id__in=keep_ids).delete()
 
@@ -1313,8 +1964,23 @@ def password_change_view(request):
             request.user.password_changed_at = timezone.now()
             request.user.save()
 
-        # Keep current session logged in after password hash changes.
+        # Keep current session logged in after password hash changes, update its token hash after cycle_key(), and revoke all other sessions (W7).
         update_session_auth_hash(request, request.user)
+        current_session_id = request.session.get("user_session_id")
+        if current_session_id and request.session.session_key:
+            UserSession.objects.filter(id=current_session_id, user=request.user, revoked_at__isnull=True).update(
+                session_token_hash=hash_session_token(request.session.session_key)
+            )
+        other_sessions = UserSession.objects.filter(user=request.user, revoked_at__isnull=True)
+        if current_session_id:
+            other_sessions = other_sessions.exclude(id=current_session_id)
+        revoked_count = other_sessions.update(revoked_at=timezone.now())
+        if revoked_count:
+            log_security_event(
+                request,
+                "session.revoked",
+                {"by": "password_change", "count": revoked_count},
+            )
         log_security_event(request, "auth.password.changed", {})
 
         # Notify the user by email that their password was changed.
@@ -1343,12 +2009,16 @@ def password_change_view(request):
     if request.method == "POST" and "old_password" in form.errors:
         log_security_event(request, "auth.password_change.old_password_failed", {}, logging.WARNING)
 
-    return render(request, "kura/accounts/password_change.html", {"form": form})
+    return render(
+        request,
+        "kura/accounts/password_change.html",
+        {"form": form},
+        status=400 if request.method == "POST" else 200,
+    )
 
 
 def verify_second_factor(user, code):
-    """
-    Checks a typed authenticator-app code or recovery code for one user.
+    """Check a typed authenticator-app code or recovery code for one user.
     Used by the password reset page. Returns "totp", "recovery_code", or None.
     Security: same checks as the login MFA step. django-otp throttles repeated
     wrong guesses, and a used recovery code is deleted (single use).
@@ -1364,8 +2034,7 @@ def verify_second_factor(user, code):
 
 
 def create_reset_token(user):
-    """
-    Makes a single-use password reset token valid for 30 minutes.
+    """Make a single-use password reset token valid for 30 minutes.
     Used by both reset methods (email link and authenticator code).
     Returns (raw_token, token_record). Only the SHA-256 hash is saved.
     """
@@ -1376,25 +2045,31 @@ def create_reset_token(user):
         token_hash=token_hash,
         expires_at=timezone.now() + timezone.timedelta(minutes=30),
     )
+    log_security_event(
+        None,
+        "password_reset.token_created",
+        {"user_id": user.id, "expires_at": record.expires_at.isoformat()},
+    )
     return raw_token, record
 
 
+@login_not_required
+@never_cache
 def password_reset_request_view(request):
-    """
-    Starts a password reset by emailing a single-use, 30-minute link.
+    """Start a password reset by emailing a single-use, 30-minute link.
     Who can use it: Public unauthenticated users.
     Security: Unknown and known emails get the same generic answer, so the page
     cannot be used to find out which accounts exist. Accounts with MFA must also
     give a second-factor code on the confirm page (AUTH-03).
-"""
+    """
     form = PasswordResetRequestForm(request.POST or None)
 
     if request.method == "POST" and form.is_valid():
         email = form.cleaned_data["email"].strip().lower()
         user = User.objects.filter(email=email, is_active=True).first()
 
-        # At most 2 reset emails per account every 5 minutes, so nobody can flood
-        # someone's inbox. Extra requests are ignored without telling the visitor.
+        # At most 2 reset emails per account every 5 minutes, so nobody can flood someone's inbox.
+        # Extra requests are ignored without telling the visitor.
         recent_requests = 0
         if user:
             recent_requests = PasswordResetToken.objects.filter(
@@ -1406,9 +2081,8 @@ def password_reset_request_view(request):
         if user and recent_requests < 2:
             raw_token, reset_token = create_reset_token(user)
 
-            # Put the email in the outbox instead of sending it here, so the page
-            # answers just as fast whether or not the account exists. The link
-            # uses the fixed SITE_URL, never the Host header the visitor sent.
+            # Put the email in the outbox instead of sending it here, so the page answers just as fast whether or not the account exists.
+            # The link uses the fixed SITE_URL, never the Host header the visitor sent.
             reset_url = settings.SITE_URL + reverse("kura:password_reset_confirm", kwargs={"token": raw_token})
             queued = queue_email(
                 f"password-reset:{reset_token.id}",
@@ -1431,18 +2105,27 @@ def password_reset_request_view(request):
         )
         return redirect("kura:login")
 
-    return render(request, "kura/accounts/password_reset_request.html", {"form": form})
+    if request.method == "POST":
+        log_invalid_form(request, form)
+
+    return render(
+        request,
+        "kura/accounts/password_reset_request.html",
+        {"form": form},
+        status=400 if request.method == "POST" else 200,
+    )
 
 
+@login_not_required
+@never_cache
 def password_reset_confirm_view(request, token):
-    """
-    Completes password reset using a token from the email.
+    """Complete password reset using a token from the email.
     Who can use it: Public users with a valid token.
     Security: Validates SHA-256 hash, 30-min window, single-use, and revokes all user sessions.
     Accounts with MFA must also give a valid authenticator or recovery code, so
     the emailed link alone cannot take over the account (AUTH-03). A wrong code
     uses up the link, which stops guessing codes against one link.
-"""
+    """
     token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
 
     # Look up unused, unexpired reset token.
@@ -1461,30 +2144,54 @@ def password_reset_confirm_view(request, token):
 
     form = PasswordResetConfirmForm(reset_record.user, request.POST or None)
 
+    # Do not consume the reset token if the chosen password is breached.
+    if request.method == "POST" and form.is_valid():
+        try:
+            check_breached_password(form.cleaned_data["new_password"])
+        except ValidationError as error:
+            form.add_error("new_password", error)
+
     if request.method == "POST" and form.is_valid():
         new_password = form.cleaned_data["new_password"]
-        user = reset_record.user
 
-        # Second factor: required for accounts with MFA. A wrong code spends
-        # the link so nobody can keep guessing codes with it.
-        if user.mfa_enabled:
-            method_used = verify_second_factor(user, form.cleaned_data["code"].strip())
-            if not method_used:
-                reset_record.used_at = timezone.now()
-                reset_record.save(update_fields=["used_at"])
-                log_security_event(request, "auth.password.reset_2fa_failed", {}, logging.WARNING)
-                messages.error(request, "Invalid security code. Please request a new reset link.")
-                return redirect("kura:password_reset_request")
-            log_security_event(request, "auth.password.reset_2fa_ok", {"method": method_used})
-
-        # Record the previous password hash and keep only the newest PASSWORD_HISTORY_COUNT rows (AUTH-06).
+        # Lock the reset token row inside atomic() and re-verify unused + unexpired (P1).
         with transaction.atomic():
+            reset_record = (
+                PasswordResetToken.objects.select_for_update()
+                .select_related("user")
+                .filter(
+                    id=reset_record.id,
+                    used_at__isnull=True,
+                    expires_at__gt=timezone.now(),
+                )
+                .first()
+            )
+            if not reset_record:
+                log_security_event(request, "auth.password.reset_invalid_token", {}, logging.WARNING)
+                messages.error(request, "This password reset link is invalid or has expired.")
+                return redirect("kura:password_reset_request")
+
+            user = reset_record.user
+
+            # Second factor: required for accounts with MFA. A wrong code spends the link inside the locked transaction so concurrent guesses cannot race.
+            if user.mfa_enabled:
+                method_used = verify_second_factor(user, form.cleaned_data["code"].strip())
+                if not method_used:
+                    reset_record.used_at = timezone.now()
+                    reset_record.save(update_fields=["used_at"])
+                    log_security_event(request, "auth.password.reset_2fa_failed", {}, logging.WARNING)
+                    messages.error(request, "Invalid security code. Please request a new reset link.")
+                    return redirect("kura:password_reset_request")
+                log_security_event(request, "auth.password.reset_2fa_ok", {"method": method_used})
+
+            # Record the previous password hash and keep only the newest PASSWORD_HISTORY_COUNT rows (AUTH-06).
             if user.password:
                 PasswordHistory.objects.create(user=user, password_hash=user.password)
+                history_limit = get_security_policy()["password_history_count"]
                 keep_ids = list(
                     PasswordHistory.objects.filter(user=user)
                     .order_by("-created_at", "-id")
-                    .values_list("id", flat=True)[: settings.PASSWORD_HISTORY_COUNT]
+                    .values_list("id", flat=True)[:history_limit]
                 )
                 PasswordHistory.objects.filter(user=user).exclude(id__in=keep_ids).delete()
 
@@ -1496,12 +2203,12 @@ def password_reset_confirm_view(request, token):
 
             # Mark token as consumed.
             reset_record.used_at = timezone.now()
-            reset_record.save()
+            reset_record.save(update_fields=["used_at"])
 
-        # Revoke all existing sessions for this user.
-        sessions_revoked = UserSession.objects.filter(user=user, revoked_at__isnull=True).update(
-            revoked_at=timezone.now()
-        )
+            # Revoke all existing sessions for this user.
+            sessions_revoked = UserSession.objects.filter(user=user, revoked_at__isnull=True).update(
+                revoked_at=timezone.now()
+            )
 
         # Record the account whose password changed and how many sessions were ended.
         log_security_event(
@@ -1522,14 +2229,21 @@ def password_reset_confirm_view(request, token):
         messages.success(request, "Your password has been reset. Please log in with your new password.")
         return redirect("kura:login")
 
+    if request.method == "POST":
+        log_invalid_form(request, form)
+
     context = {"form": form, "needs_code": reset_record.user.mfa_enabled}
-    return render(request, "kura/accounts/password_reset_confirm.html", context)
+    return render(
+        request,
+        "kura/accounts/password_reset_confirm.html",
+        context,
+        status=400 if request.method == "POST" else 200,
+    )
 
 
 @login_required
 def mfa_setup_view(request):
-    """
-    Configures TOTP authenticator app and generates backup recovery codes.
+    """Set up a TOTP authenticator app and generate recovery codes.
     Who can use it: Authenticated users.
     Security:
     - If MFA is already enabled, requires fresh step-up authentication within 300 seconds
@@ -1560,12 +2274,13 @@ def mfa_setup_view(request):
                 "form": step_up_form,
                 "needs_reauth": True,
             },
+            status=400 if request.method == "POST" else 200,
         )
 
     form = MFAVerifyForm(request.POST or None)
 
-    # Fetch or create the TOTP device. It keeps django-otp's confirmed flag,
-    # throttling and replay state; its own "key" is a random placeholder.
+    # Fetch or create the TOTP device.
+    # It keeps django-otp's confirmed flag, throttling and replay state; its own "key" is a random placeholder.
     device, _ = TOTPDevice.objects.get_or_create(
         user=request.user,
         name="default",
@@ -1582,12 +2297,10 @@ def mfa_setup_view(request):
         # Decrypt the seed in memory only, to draw the QR code.
         seed_hex = decrypt_mfa_secret(request.user.mfa_secret)
     except ValidationError:
-        # Vault is down or sealed: show the page with a warning instead of a
-        # QR code (the template shows it), and answer 503 "Service Unavailable".
+        # Vault is down or sealed: show the page with a warning instead of a QR code (the template shows it), and answer 503 "Service Unavailable".
         return render(request, "kura/accounts/mfa_setup.html", {"form": form, "qr_code_url": None}, status=503)
 
-    # Build the standard "otpauth://" link that authenticator apps read from the
-    # QR code (Base32 seed, SHA1, 6 digits, 30-second period, issuer "Kura").
+    # Build the standard "otpauth://" link that authenticator apps read from the QR code (Base32 seed, SHA1, 6 digits, 30-second period, issuer "Kura").
     secret_b32 = b32encode(bytes.fromhex(seed_hex)).decode("ascii")
     manual_key = " ".join(secret_b32[i : i + 4] for i in range(0, len(secret_b32), 4))
     otpauth_query = urllib.parse.urlencode(
@@ -1628,8 +2341,8 @@ def mfa_setup_view(request):
             # Remove any previous recovery tokens.
             StaticToken.objects.filter(device=static_device).delete()
 
-            # Generate 10 new random 8-character recovery codes. The user sees the
-            # codes once; the database only gets their keyed hashes.
+            # Generate 10 new random 8-character recovery codes.
+            # The user sees the codes once; the database only gets their keyed hashes.
             recovery_codes = []
             for _ in range(10):
                 token_val = secrets.token_hex(4).upper()
@@ -1653,16 +2366,16 @@ def mfa_setup_view(request):
             "qr_code_url": qr_code_data_uri,
             "manual_key": manual_key,
         },
+        status=400 if request.method == "POST" else 200,
     )
 
 
 @login_required
 def mfa_setup_complete_view(request):
-    """
-    Displays the 10 static recovery codes once after MFA setup.
+    """Show the 10 static recovery codes once after MFA setup.
     Who can use it: Authenticated users who just completed MFA setup.
     Security: Clears codes from session immediately after display.
-"""
+    """
     recovery_codes = request.session.pop("recovery_codes", None)
     if not recovery_codes:
         return redirect("kura:home")
@@ -1676,8 +2389,7 @@ def mfa_setup_complete_view(request):
 
 @login_required
 def user_sessions_view(request):
-    """
-    Shows the logged-in user their active sessions so they can review and end them.
+    """Show the logged-in user their active sessions so they can review and end them.
     Who can use it: Any authenticated user.
     Security: Queries are strictly scoped to request.user (ACL-02). Never exposes
     session_token_hash; shows only device, IP address, start time and expiry.
@@ -1706,8 +2418,7 @@ def user_sessions_view(request):
 
 @login_required
 def user_session_revoke_view(request, session_id):
-    """
-    Revokes one of the logged-in user's own sessions.
+    """Revoke one of the logged-in user's own sessions.
     Who can use it: Any authenticated user, for their own sessions only.
     Security: POST only with CSRF protection. Uses get_object_or_404 filtered by
     user=request.user so another user's session ID returns 404 (IDOR guard, ACL-02).
@@ -1743,10 +2454,255 @@ def user_session_revoke_view(request, session_id):
     return redirect("kura:user_sessions")
 
 
+@login_not_required
+def privacy_notice_view(request):
+    """Show Kura's GDPR / PDPL / FERPA privacy notice and data-subject rights summary.
+    Who can use it: Anyone (publicly accessible without signing in).
+    Security: Read-only GET page; contains no user-specific or sensitive data.
+    """
+    if request.method != "GET":
+        return HttpResponseNotAllowed(["GET"])
+    return render(request, "kura/accounts/privacy_notice.html")
+
+
+@login_required
+def privacy_dashboard_view(request):
+    """Show the signed-in user's personal data summary and GDPR self-service controls.
+    Who can use it: Any authenticated user, for their own account only.
+    Security: Strictly scoped to request.user; shows no secrets or unreleased grades.
+    """
+    if request.method != "GET":
+        return HttpResponseNotAllowed(["GET"])
+    user = request.user
+    erasure_form = PrivacyErasureForm()
+    counts = {
+        "sessions": UserSession.objects.filter(user=user).count(),
+        "enrollments": Enrollment.objects.filter(student=user).count(),
+        "released_grades": (
+            Grade.objects.filter(student=user, status=GradeStatus.RELEASED).count()
+            if can_access_learning_records(user)
+            else 0
+        ),
+        "attempts": (
+            AssessmentAttempt.objects.filter(student=user).count() if can_access_learning_records(user) else 0
+        ),
+        "attendance": AttendanceRecord.objects.filter(student=user).count(),
+    }
+    return render(
+        request,
+        "kura/accounts/privacy_dashboard.html",
+        {"erasure_form": erasure_form, "counts": counts},
+    )
+
+
+@login_required
+def privacy_export_view(request):
+    """Export the signed-in user's own personal and released academic data as JSON.
+    Who can use it: Any authenticated user (own data only).
+    Security: Strictly scoped to request.user; excludes password hashes, MFA secrets,
+    session token hashes, exam answer keys, and unreleased draft/finalized grades.
+    """
+    if request.method != "GET":
+        return HttpResponseNotAllowed(["GET"])
+
+    user = request.user
+    student_profile = StudentProfile.objects.filter(user=user).select_related("department").first()
+    staff_profile = StaffProfile.objects.filter(user=user).select_related("department").first()
+
+    payload = {
+        "exported_at": timezone.now().isoformat(),
+        "account": {
+            "id": str(user.id),
+            "email": user.email,
+            "first_name": user.first_name,
+            "last_name": user.last_name,
+            "mfa_enabled": user.mfa_enabled,
+            "is_processing_restricted": user.is_processing_restricted,
+            "erasure_requested_at": user.erasure_requested_at.isoformat() if user.erasure_requested_at else None,
+            "created_at": user.created_at.isoformat(),
+            "roles": list(UserRole.objects.filter(user=user).values_list("role__name", flat=True)),
+        },
+        "student_profile": (
+            {
+                "department": student_profile.department.code,
+                "current_level": student_profile.current_level,
+                "matriculation_year": student_profile.matriculation_year,
+            }
+            if student_profile
+            else None
+        ),
+        "staff_profile": (
+            {
+                "department": staff_profile.department.code if staff_profile.department else None,
+                "staff_title": staff_profile.staff_title,
+                "office_location": staff_profile.office_location,
+            }
+            if staff_profile
+            else None
+        ),
+        "enrollments": [
+            {
+                "course_code": enr.course.code,
+                "course_title": enr.course.title,
+                "status": enr.status,
+                "enrolled_at": enr.enrolled_at.isoformat(),
+            }
+            for enr in Enrollment.objects.filter(student=user).select_related("course")
+        ],
+        "attendance_records": [
+            {
+                "course_code": rec.session.module.course.code,
+                "session_title": rec.session.title,
+                "status": rec.status,
+                "method": rec.method,
+                "verified_at": rec.verified_at.isoformat(),
+            }
+            for rec in AttendanceRecord.objects.filter(student=user).select_related("session__module__course")
+        ],
+        "sessions": [
+            {
+                "id": str(sess.id),
+                "ip_address": sess.ip_address,
+                "user_agent": sess.user_agent,
+                "created_at": sess.created_at.isoformat(),
+                "expires_at": sess.expires_at.isoformat(),
+                "revoked_at": sess.revoked_at.isoformat() if sess.revoked_at else None,
+            }
+            for sess in UserSession.objects.filter(user=user).order_by("-created_at")
+        ],
+    }
+
+    if can_access_learning_records(user):
+        payload["released_grades"] = [
+            {
+                "assessment": g.assessment.title,
+                "score": str(g.score),
+                "feedback": g.feedback,
+                "released_at": g.released_at.isoformat() if g.released_at else None,
+            }
+            for g in Grade.objects.filter(student=user, status=GradeStatus.RELEASED).select_related("assessment")
+        ]
+        payload["released_course_results"] = [
+            {
+                "course_code": r.course.code,
+                "final_score": str(r.final_score),
+                "released_at": r.released_at.isoformat() if r.released_at else None,
+            }
+            for r in CourseResult.objects.filter(student=user, status=GradeStatus.RELEASED).select_related("course")
+        ]
+        payload["assessment_attempts"] = [
+            {
+                "assessment": att.assessment.title,
+                "attempt_no": att.attempt_no,
+                "status": att.status,
+                "started_at": att.started_at.isoformat(),
+                "submitted_at": att.submitted_at.isoformat() if att.submitted_at else None,
+                "submission_hash": att.submission_hash,
+            }
+            for att in AssessmentAttempt.objects.filter(student=user).select_related("assessment")
+        ]
+        payload["grade_appeals"] = [
+            {
+                "assessment": ap.grade.assessment.title,
+                "status": ap.status,
+                "reason": ap.reason,
+                "response": ap.response,
+                "created_at": ap.created_at.isoformat(),
+            }
+            for ap in GradeAppeal.objects.filter(grade__student=user).select_related("grade__assessment")
+        ]
+
+    log_security_event(request, "privacy.data_exported", {})
+    response = HttpResponse(json.dumps(payload, indent=2), content_type="application/json")
+    response["Content-Disposition"] = 'attachment; filename="kura-my-data.json"'
+    response["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    response["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
+@login_required
+def privacy_restrict_view(request):
+    """Toggle the GDPR Art. 18 processing restriction flag on the signed-in user.
+    Who can use it: Any authenticated user, for their own account only.
+    Security: POST only with CSRF protection; logs privacy.restriction_updated.
+    """
+    if request.method != "POST":
+        return HttpResponseNotAllowed(["POST"])
+    user = request.user
+    user.is_processing_restricted = not user.is_processing_restricted
+    user.save(update_fields=["is_processing_restricted"])
+    log_security_event(
+        request,
+        "privacy.restriction_updated",
+        {"restricted": user.is_processing_restricted},
+    )
+    if user.is_processing_restricted:
+        messages.success(request, "Optional processing (such as reminder emails) is now restricted for your account.")
+    else:
+        messages.success(request, "Processing restriction lifted for your account.")
+    return redirect("kura:privacy_dashboard")
+
+
+@login_required
+def privacy_erasure_view(request):
+    """Process a GDPR Art. 17 erasure request with academic and legal retention exceptions.
+    Who can use it: Any authenticated user, for their own account only.
+    Security: POST only with CSRF and explicit confirmation; clears non-exempt auxiliary
+    session/reset/directory metadata while retaining academic records and audit trails.
+    """
+    if request.method != "POST":
+        return HttpResponseNotAllowed(["POST"])
+
+    form = PrivacyErasureForm(request.POST)
+    if not form.is_valid():
+        log_invalid_form(request, form)
+        messages.error(request, "Confirm the erasure notice before submitting your request.")
+        return redirect("kura:privacy_dashboard")
+
+    user = request.user
+    now = timezone.now()
+    current_session_id = request.session.get("user_session_id")
+    with transaction.atomic():
+        # Clear optional non-exempt metadata: other session history, pending reset tokens, optional office room.
+        other_sessions = UserSession.objects.filter(user=user)
+        if current_session_id:
+            other_sessions = other_sessions.exclude(id=current_session_id)
+        other_sessions.update(ip_address=None, user_agent="", revoked_at=now)
+        PasswordResetToken.objects.filter(user=user, used_at__isnull=True).delete()
+        StaffProfile.objects.filter(user=user).update(office_location="")
+
+        user.is_processing_restricted = True
+        user.erasure_requested_at = now
+        user.save(update_fields=["is_processing_restricted", "erasure_requested_at"])
+
+    has_academic_records = (
+        Enrollment.objects.filter(student=user).exists()
+        or AttendanceRecord.objects.filter(student=user).exists()
+        or (
+            can_access_learning_records(user)
+            and (
+                Grade.objects.filter(student=user).exists()
+                or AssessmentAttempt.objects.filter(student=user).exists()
+                or CourseResult.objects.filter(student=user).exists()
+            )
+        )
+    )
+    log_security_event(
+        request,
+        "privacy.erasure_requested",
+        {"retained_academic_records": has_academic_records},
+        logging.WARNING,
+    )
+    messages.success(
+        request,
+        "Erasure request recorded: auxiliary session metadata and optional details were cleared, and optional processing is restricted. Academic, grading, and audit records remain retained under institutional and statutory obligations.",
+    )
+    return redirect("kura:privacy_dashboard")
+
+
 @login_required
 def quarantine_list_view(request):
-    """
-    Lists uploads that ClamAV rejected and quarantined, newest first.
+    """List uploads that ClamAV rejected and quarantined, newest first.
     Who can use it: Admins only.
     Security: checks the Admin role first; shows only details (who, when, file
     name, size, SHA-256, detection), never the file itself. There is no download.
@@ -1771,8 +2727,7 @@ def quarantine_list_view(request):
 
 @login_required
 def quarantine_delete_view(request, quarantined_file_id):
-    """
-    Permanently deletes one quarantined upload after an Admin has looked at it.
+    """Permanently deletes one quarantined upload after an Admin has looked at it.
     Who can use it: Admins only.
     Security: POST only with CSRF token, Admin role check, explicit confirmation
     checkbox (DeleteConfirmationForm), and the deletion is written to the security log.
@@ -1805,11 +2760,10 @@ def quarantine_delete_view(request, quarantined_file_id):
 
 @login_required
 def admin_sessions_view(request):
-    """
-    Lists and filters session records across the university.
+    """List and filter session records across the university.
     Who can use it: Administrators only.
     Security: Validates filters with a Django form and never displays session tokens.
-"""
+    """
     # Check the role before loading any other user's session records.
     if not has_role(request.user, "Admin"):
         raise PermissionDenied
@@ -1860,11 +2814,10 @@ def admin_sessions_view(request):
 
 @login_required
 def admin_sessions_revoke_view(request):
-    """
-    Ends one session or all active sessions belonging to a selected user.
+    """Ends one session or all active sessions belonging to a selected user.
     Who can use it: Administrators only.
     Security: Requires POST, CSRF, validated identifiers, and logs every revoked session.
-"""
+    """
     # Only administrators may end sessions, and only POST can change them.
     if not has_role(request.user, "Admin"):
         raise PermissionDenied
@@ -1909,18 +2862,15 @@ def admin_sessions_revoke_view(request):
     return redirect("kura:admin_sessions")
 
 
-# ==========================================
 # Admin features (staff & roles)
-# ==========================================
 
 
 @login_required
 def staff_list_view(request):
-    """
-    Displays the list of staff accounts for administrative management.
+    """Show the list of staff accounts for administrative management.
     Who can use it: System administrators.
     Security: Strictly restricted to users holding the Admin role.
-"""
+    """
     # Verify the current user is an administrator.
     if not has_role(request.user, "Admin"):
         raise PermissionDenied
@@ -1983,8 +2933,7 @@ def staff_list_view(request):
 
 @login_required
 def admin_users_view(request):
-    """
-    Displays all user accounts (staff and students) for administrative lock/deactivation/role management.
+    """Show all user accounts (staff and students) for administrative lock/deactivation/role management.
     Who can use it: System administrators only.
     Security: Restricted to Admin role; exposes account status and roles only, never grades or academic content.
     """
@@ -2027,16 +2976,23 @@ def admin_users_view(request):
 
 @login_required
 def staff_create_view(request):
-    """
-    Creates a new staff account and profile with an auto-generated temporary password.
+    """Create a new staff account and profile with an auto-generated temporary password.
     Who can use it: System administrators.
     Security: Restricted to Admin role; enforces must_change_password=True on first login.
-"""
+    """
     # Check administrator permission.
     if not has_role(request.user, "Admin"):
         raise PermissionDenied
 
     form = StaffCreateForm(request.POST or None)
+
+    # Check the generated temporary password before creating the account.
+    if request.method == "POST" and form.is_valid():
+        temporary_password = secrets.token_urlsafe(12)
+        try:
+            check_breached_password(temporary_password)
+        except ValidationError as error:
+            form.add_error(None, error)
 
     if request.method == "POST" and form.is_valid():
         email = form.cleaned_data["email"].strip().lower()
@@ -2046,9 +3002,6 @@ def staff_create_view(request):
         staff_title = form.cleaned_data["staff_title"].strip()
         room = form.cleaned_data["room"]
         office_location = str(room) if room else ""
-
-        # Generate a secure 16-character temporary password.
-        temporary_password = secrets.token_urlsafe(12)
 
         with transaction.atomic():
             # Create user account requiring password rotation on first login.
@@ -2069,9 +3022,8 @@ def staff_create_view(request):
                 office_location=office_location,
             )
 
-            # The title list holds the five staff role names, so the chosen title
-            # is also the account's first system role. Without it the new account
-            # could not open any staff page until an Admin assigned a role by hand.
+            # The title list holds the five staff role names, so the chosen title is also the account's first system role.
+            # Without it the new account could not open any staff page until an Admin assigned a role by hand.
             staff_role = Role.objects.get(name=staff_title)
             UserRole.objects.create(user=new_user, role=staff_role, assigned_by=request.user)
 
@@ -2089,84 +3041,138 @@ def staff_create_view(request):
         log_invalid_form(request, form)
 
     rooms = list(Room.objects.order_by("building__name", "name").values("id", "building_id", "name"))
-    return render(request, "kura/accounts/staff_create.html", {"form": form, "office_rooms": rooms})
+    return render(
+        request,
+        "kura/accounts/staff_create.html",
+        {"form": form, "office_rooms": rooms},
+        status=400 if request.method == "POST" else 200,
+    )
 
 
 @login_required
 def security_policy_view(request):
-    """
-    Shows the security rules Kura enforces right now, read from the settings.
+    """Let Administrators review and update SecurityPolicy rules.
     Who can use it: Admins only.
-    Security: read-only (GET only). It shows rule values such as lengths and
-    time limits, never keys, passwords or other secrets. Changing a rule means
-    changing config/settings.py and redeploying, which keeps every change in
-    version control.
+    Security: Enforces Admin role, safe bounded form validation, CSRF protection,
+    and a fresh second factor (step-up MFA) before saving changes; logs
+    admin.security_policy.changed with old and new numeric bounds (no secrets).
     """
-    # Only the Admin role sets and reviews system security policy.
     if not has_role(request.user, "Admin"):
         raise PermissionDenied
-    if request.method != "GET":
-        return HttpResponseNotAllowed(["GET"])
 
-    # The minimum length lives in the options of Django's length validator.
-    minimum_password_length = None
-    for validator in settings.AUTH_PASSWORD_VALIDATORS:
-        if validator["NAME"].endswith("MinimumLengthValidator"):
-            minimum_password_length = validator.get("OPTIONS", {}).get("min_length")
+    current = get_security_policy()
+    policy_instance = SecurityPolicy.objects.filter(pk=1).first() or SecurityPolicy(id=1, **current)
 
-    # Each entry is (area, rule, value) so the template can group the rows.
+    if request.method == "POST":
+        if not has_fresh_second_factor(request):
+            return redirect_to_reauth(request, reverse("kura:security_policy"))
+
+        form = SecurityPolicyForm(request.POST, instance=policy_instance)
+        if form.is_valid():
+            old_values = dict(current)
+            with transaction.atomic():
+                saved_policy = form.save(commit=False)
+                saved_policy.id = 1
+                saved_policy.updated_by = request.user
+                saved_policy.save()
+            changes = {}
+            for field in form.fields:
+                new_val = getattr(saved_policy, field)
+                if old_values.get(field) != new_val:
+                    changes[field] = {"old": old_values.get(field), "new": new_val}
+            if changes:
+                log_security_event(
+                    request,
+                    "admin.security_policy.changed",
+                    {"changes": changes},
+                    logging.WARNING,
+                )
+            messages.success(request, "Security policy updated.")
+            return redirect("kura:security_policy")
+        log_invalid_form(request, form)
+    else:
+        form = SecurityPolicyForm(instance=policy_instance)
+
     policies = [
-        ("Passwords", "Minimum length", f"{minimum_password_length} characters"),
+        ("Passwords", "Minimum length", f"{current['min_password_length']} characters"),
         ("Passwords", "Checked against known data breaches", "Yes (HaveIBeenPwned)"),
-        ("Passwords", "Recent passwords that cannot be reused", settings.PASSWORD_HISTORY_COUNT),
+        ("Passwords", "Recent passwords that cannot be reused", current["password_history_count"]),
         ("Passwords", "Hashing algorithm", "Argon2id"),
-        ("Sign-in", "Failed attempts before a temporary lockout", settings.AXES_FAILURE_LIMIT),
-        ("Sign-in", "Temporary lockout length", f"{settings.AXES_COOLOFF_TIME} hour(s)"),
+        ("Sign-in", "Failed attempts before a temporary lockout", current["axes_failure_limit"]),
+        ("Sign-in", "Temporary lockout length", f"{current['axes_cooloff_hours']} hour(s)"),
         ("Sign-in", "Second factor", "Required for every account (authenticator app)"),
         ("Sign-in", "Fresh second factor for sensitive actions", f"{FRESH_SECOND_FACTOR_SECONDS // 60} minutes"),
-        ("Sessions", "Idle timeout", f"{settings.SESSION_COOKIE_AGE // 60} minutes"),
-        ("Sessions", "Absolute limit", f"{settings.SESSION_ABSOLUTE_HOURS} hours"),
+        ("Sessions", "Idle timeout", f"{current['session_idle_minutes']} minutes"),
+        ("Sessions", "Absolute limit", f"{current['session_absolute_hours']} hours"),
         ("Sessions", "Ends when the browser closes", "Yes" if settings.SESSION_EXPIRE_AT_BROWSER_CLOSE else "No"),
         ("Uploads", "Maximum file size", f"{MAX_UPLOAD_BYTES // (1024 * 1024)} MiB"),
         ("Uploads", "Allowed file types", f"{len(ALLOWED_UPLOAD_MIME_TYPES)} types, checked by content"),
         ("Uploads", "Virus scan required", "Yes" if settings.CLAMAV_REQUIRED else "No (development only)"),
     ]
-    return render(request, "kura/accounts/security_policy.html", {"policies": policies})
+    return render(
+        request,
+        "kura/accounts/security_policy.html",
+        {"policies": policies, "form": form},
+        status=400 if request.method == "POST" else 200,
+    )
 
 
 @login_required
 def staff_settings_view(request):
-    """Manage departments and office locations. Admin only; POST and form validation protect changes."""
+    """Manage departments (including appointing heads), buildings, and rooms. Admin only (M11)."""
     if not has_role(request.user, "Admin"):
         raise PermissionDenied
 
     # Bind only the submitted form so unrelated forms remain usable.
     kind = request.POST.get("kind") if request.method == "POST" else None
     department_form = DepartmentForm(request.POST if kind == "department" else None)
+    department_head_form = DepartmentHeadAssignForm(request.POST if kind == "department_head" else None)
     building_form = BuildingForm(request.POST if kind == "building" else None)
     room_form = RoomForm(request.POST if kind == "room" else None)
-    forms = {"department": department_form, "building": building_form, "room": room_form}
+    forms = {
+        "department": department_form,
+        "department_head": department_head_form,
+        "building": building_form,
+        "room": room_form,
+    }
     if request.method == "POST" and kind in forms:
         submitted_form = forms[kind]
         if submitted_form.is_valid():
-            obj = submitted_form.save()
-            # kind is one of the fixed keys in the forms dict, never a raw POST value,
-            # so the event name cannot be chosen by the client. Log the ID only (LOG-02).
-            log_security_event(request, f"admin.{kind}.saved", {"id": str(obj.pk)})
+            if kind == "department_head":
+                department = submitted_form.cleaned_data["department"]
+                head_user = submitted_form.cleaned_data["head_user"]
+                with transaction.atomic():
+                    department.head_user = head_user
+                    department.save(update_fields=["head_user"])
+                log_security_event(
+                    request,
+                    "admin.department_head.assigned",
+                    {
+                        "department_id": department.id,
+                        "target_user_id": str(head_user.id) if head_user else None,
+                    },
+                )
+            else:
+                saved_record = submitted_form.save()
+                # kind is one of the fixed keys in the forms dict, never a raw POST value (LOG-02).
+                log_security_event(request, f"admin.{kind}.saved", {"id": str(saved_record.pk)})
             messages.success(request, "Saved successfully.")
             return redirect("kura:staff_settings")
         # Log which fields failed, never the submitted names or codes (LOG-03).
         log_invalid_form(request, submitted_form)
     return render(request, "kura/accounts/staff_settings.html", {
-        "department_form": department_form, "building_form": building_form, "room_form": room_form,
-        "departments": Department.objects.order_by("name"),
+        "department_form": department_form,
+        "department_head_form": department_head_form,
+        "building_form": building_form,
+        "room_form": room_form,
+        "departments": Department.objects.select_related("head_user").order_by("name"),
         "buildings": Building.objects.order_by("name"),
         "rooms": Room.objects.select_related("building").order_by("building__name", "name"),
-    })
+    }, status=400 if request.method == "POST" else 200)
 
 
 def safe_admin_return_url(request):
-    """Returns a validated in-site redirect target for admin account actions."""
+    """Return a validated in-site redirect target for admin account actions."""
     next_url = request.POST.get("next") or request.GET.get("next") or ""
     if next_url and url_has_allowed_host_and_scheme(
         next_url, allowed_hosts={request.get_host()}, require_https=request.is_secure()
@@ -2177,12 +3183,11 @@ def safe_admin_return_url(request):
 
 @login_required
 def user_deactivate_view(request, user_id):
-    """
-    Deactivates a user account and immediately revokes all active sessions.
+    """Deactivates a user account and immediately revokes all active sessions.
     Who can use it: System administrators.
     Security: Admin only; POST only; fresh second factor (ACL-05); administrators
     cannot deactivate themselves.
-"""
+    """
     if request.method != "POST":
         return HttpResponseNotAllowed(["POST"])
 
@@ -2232,11 +3237,10 @@ def user_deactivate_view(request, user_id):
 
 @login_required
 def user_lock_toggle_view(request, user_id):
-    """
-    Toggles administrative lockout for a user account.
+    """Toggle administrative lockout for a user account.
     Who can use it: System administrators.
     Security: Admin only; POST only; administrators cannot lock themselves.
-"""
+    """
     if request.method != "POST":
         return HttpResponseNotAllowed(["POST"])
 
@@ -2272,13 +3276,12 @@ def user_lock_toggle_view(request, user_id):
 
 @login_required
 def user_roles_view(request, user_id):
-    """
-    Manages assigned system roles for a user.
+    """Manage assigned system roles for a user.
     Who can use it: System administrators.
     Security: Admin only; fresh second factor before any change (ACL-05); validates
     the action and role through a Django form, and enforces strict separation of
     duty between Admin and grading roles.
-"""
+    """
     # Check administrator permission.
     if not has_role(request.user, "Admin"):
         raise PermissionDenied
@@ -2307,14 +3310,20 @@ def user_roles_view(request, user_id):
         removed_roles = []
 
         if action == "assign":
-            # Rule: Block assigning Admin to an Instructor or Teaching Assistant.
-            if target_role.name == "Admin" and any(r in ("Instructor", "Teaching assistant") for r in existing_roles):
-                messages.error(request, "Separation of duty: Administrators cannot hold grading roles.")
+            # Separation of duty: Admin cannot be combined with academic/grading/student roles (W9).
+            admin_incompatible_roles = ("Instructor", "Teaching assistant", "Department head", "Student")
+            if target_role.name == "Admin" and any(r in admin_incompatible_roles for r in existing_roles):
+                messages.error(
+                    request,
+                    "Separation of duty: Administrators cannot hold academic, grading, or student roles.",
+                )
                 return redirect("kura:user_roles", user_id=target_user.id)
 
-            # Rule: Block assigning Instructor or TA to an Administrator.
-            if target_role.name in ("Instructor", "Teaching assistant") and "Admin" in existing_roles:
-                messages.error(request, "Separation of duty: Administrators cannot hold grading roles.")
+            if target_role.name in admin_incompatible_roles and "Admin" in existing_roles:
+                messages.error(
+                    request,
+                    "Separation of duty: Administrators cannot hold academic, grading, or student roles.",
+                )
                 return redirect("kura:user_roles", user_id=target_user.id)
 
             _, created = UserRole.objects.get_or_create(
@@ -2327,12 +3336,26 @@ def user_roles_view(request, user_id):
             messages.success(request, f"Assigned role {target_role.name} to {target_user.email}.")
 
         elif action == "remove":
+            if target_user.id == request.user.id and target_role.name == "Admin":
+                messages.error(request, "You cannot remove the Admin role from yourself.")
+                return redirect("kura:user_roles", user_id=target_user.id)
             deleted_count, _ = UserRole.objects.filter(user=target_user, role=target_role).delete()
             if deleted_count:
                 removed_roles.append(target_role.name)
             messages.success(request, f"Removed role {target_role.name} from {target_user.email}.")
 
         if added_roles or removed_roles:
+            # Force re-authentication with a fresh session ID whenever roles change (M6).
+            revoked_count = UserSession.objects.filter(user=target_user, revoked_at__isnull=True).update(
+                revoked_at=timezone.now()
+            )
+            if revoked_count:
+                log_security_event(
+                    request,
+                    "session.revoked",
+                    {"target_user_id": target_user.id, "count": revoked_count, "by": "role_change"},
+                    logging.WARNING,
+                )
             log_security_event(
                 request,
                 "admin.role.changed",
@@ -2357,23 +3380,28 @@ def user_roles_view(request, user_id):
     )
 
 
-# ==========================================
 # Registrar features (students & enrollment)
-# ==========================================
 
 
 @login_required
 def student_create_view(request):
-    """
-    Creates a new student account and profile with an auto-generated temporary password.
+    """Create a new student account and profile with an auto-generated temporary password.
     Who can use it: Academic registrar.
     Security: Restricted to Registrar role; assigns Student role automatically.
-"""
+    """
     # Check registrar permission.
     if not has_role(request.user, "Registrar"):
         raise PermissionDenied
 
     form = StudentCreateForm(request.POST or None)
+
+    # Check the generated temporary password before creating the account.
+    if request.method == "POST" and form.is_valid():
+        temporary_password = secrets.token_urlsafe(12)
+        try:
+            check_breached_password(temporary_password)
+        except ValidationError as error:
+            form.add_error(None, error)
 
     if request.method == "POST" and form.is_valid():
         email = form.cleaned_data["email"].strip().lower()
@@ -2382,9 +3410,6 @@ def student_create_view(request):
         department = form.cleaned_data["department"]
         current_level = form.cleaned_data["current_level"]
         matriculation_year = form.cleaned_data["matriculation_year"]
-
-        # Generate a secure 16-character temporary password.
-        temporary_password = secrets.token_urlsafe(12)
 
         with transaction.atomic():
             # Create student user account.
@@ -2425,16 +3450,23 @@ def student_create_view(request):
         messages.success(request, f"Student account created for {email}.")
         return redirect("kura:enrollment_list")
 
-    return render(request, "kura/accounts/student_create.html", {"form": form})
+    if request.method == "POST":
+        log_invalid_form(request, form)
+
+    return render(
+        request,
+        "kura/accounts/student_create.html",
+        {"form": form},
+        status=400 if request.method == "POST" else 200,
+    )
 
 
 @login_required
 def student_list_view(request):
-    """
-    Lists student accounts and their status for the registrar.
+    """List student accounts and their status for the registrar.
     Who can use it: Registrars.
     Security: Checks the Registrar role and validates all search filters.
-"""
+    """
     # Other roles must not browse institutional student records.
     if not has_role(request.user, "Registrar"):
         raise PermissionDenied
@@ -2483,16 +3515,21 @@ def student_list_view(request):
 
 @login_required
 def student_profile_view(request, student_id):
-    """
-    Shows a student's account details and enrollments without grades.
+    """Show a student's account details and enrollments without grades.
     Who can use it: Registrars.
     Security: Checks the role before looking up the requested student.
-"""
+    """
     # A guessed student ID must not expose a profile to other roles.
     if not has_role(request.user, "Registrar"):
         raise PermissionDenied
     student = get_object_or_404(StudentProfile.objects.select_related("user", "department"), user_id=student_id)
     enrollments = Enrollment.objects.filter(student=student.user).select_related("course").order_by("-enrolled_at")
+    if student.user_id != request.user.id:
+        log_security_event(
+            request,
+            "record.viewed",
+            {"record_type": "student_profile", "record_id": student.user_id},
+        )
     return render(
         request,
         "kura/accounts/student_profile.html",
@@ -2502,11 +3539,10 @@ def student_profile_view(request, student_id):
 
 @login_required
 def enrollment_search_view(request):
-    """
-    Finds eligible students or published courses for enrollment.
+    """Find eligible students or published courses for enrollment.
     Who can use it: Registrars.
     Security: Checks the role, validates input, limits results, and rate-limits user and IP.
-"""
+    """
     # Only registrars may search, and the search must not change data.
     if not has_role(request.user, "Registrar"):
         raise PermissionDenied
@@ -2525,7 +3561,9 @@ def enrollment_search_view(request):
         if not cache.add(lock, 1, timeout=120):
             # Log only the kind of limit; do not include the search term.
             log_security_event(request, "ratelimit.hit", {"bucket": "enrollment_search"}, logging.WARNING)
-            return HttpResponse("Too many searches. Please try again later.", status=429)
+            response = HttpResponse("Too many searches. Please try again later.", status=429)
+            response["Retry-After"] = "60"
+            return response
         try:
             count = cache.get(key, 0) + 1
             cache.set(key, count, timeout=120)
@@ -2537,7 +3575,9 @@ def enrollment_search_view(request):
         if count > 60:
             # Keep the query out of logs because it may contain personal information.
             log_security_event(request, "ratelimit.hit", {"bucket": "enrollment_search"}, logging.WARNING)
-            return HttpResponse("Too many searches. Please try again later.", status=429)
+            response = HttpResponse("Too many searches. Please try again later.", status=429)
+            response["Retry-After"] = "60"
+            return response
     query = form.cleaned_data["q"]
     kind = form.cleaned_data["kind"]
     results = []
@@ -2561,11 +3601,10 @@ def enrollment_search_view(request):
 
 @login_required
 def enrollment_list_view(request):
-    """
-    Lists course enrollments across the institution.
+    """List course enrollments across the institution.
     Who can use it: Academic registrar.
     Security: Registrar only; no grade content or course material is exposed.
-"""
+    """
     # Check registrar permission.
     if not has_role(request.user, "Registrar"):
         raise PermissionDenied
@@ -2607,11 +3646,10 @@ def enrollment_list_view(request):
 
 @login_required
 def enrollment_create_view(request):
-    """
-    Enrolls an active student into a published course.
+    """Enrolls an active student into a published course.
     Who can use it: Academic registrar.
     Security: Registrar only; sets enrolled_by to preserve registration audit trail.
-"""
+    """
     # Check registrar permission.
     if not has_role(request.user, "Registrar"):
         raise PermissionDenied
@@ -2622,48 +3660,59 @@ def enrollment_create_view(request):
         course = form.cleaned_data["course"]
         student = form.cleaned_data["student"]
 
-        # Check if enrollment already exists.
-        existing = Enrollment.objects.filter(course=course, student=student).first()
-        if existing and existing.status == EnrollmentStatus.ACTIVE:
-            messages.error(request, "This student is already actively enrolled in this course.")
-            return render(request, "kura/accounts/enrollment_create.html", {"form": form})
+        # Create or reactivate inside a transaction, catching concurrent duplicate inserts cleanly (P8).
+        try:
+            with transaction.atomic():
+                existing = Enrollment.objects.select_for_update().filter(course=course, student=student).first()
+                if existing and existing.status == EnrollmentStatus.ACTIVE:
+                    form.add_error(None, "This student is already actively enrolled in this course.")
+                    return render(request, "kura/accounts/enrollment_create.html", {"form": form}, status=400)
 
-        if existing:
-            # Re-activate previously dropped enrollment.
-            existing.status = EnrollmentStatus.ACTIVE
-            existing.enrolled_by = request.user
-            existing.dropped_by = None
-            existing.dropped_at = None
-            existing.save()
-            log_security_event(
-                request,
-                "enrollment.created",
-                {"course_id": course.id, "student_id": student.id},
-            )
-            messages.success(request, f"Re-enrolled {student.email} in {course.code}.")
-            return redirect("kura:enrollment_list")
+                if existing:
+                    existing.status = EnrollmentStatus.ACTIVE
+                    existing.enrolled_by = request.user
+                    existing.dropped_by = None
+                    existing.dropped_at = None
+                    existing.save()
+                    log_security_event(
+                        request,
+                        "enrollment.created",
+                        {"course_id": course.id, "student_id": student.id},
+                    )
+                    messages.success(request, f"Re-enrolled {student.email} in {course.code}.")
+                    return redirect("kura:enrollment_list")
 
-        # Create new active enrollment record.
-        Enrollment.objects.create(
-            course=course,
-            student=student,
-            status=EnrollmentStatus.ACTIVE,
-            enrolled_by=request.user,
-        )
+                Enrollment.objects.create(
+                    course=course,
+                    student=student,
+                    status=EnrollmentStatus.ACTIVE,
+                    enrolled_by=request.user,
+                )
+        except IntegrityError:
+            form.add_error(None, "This student is already actively enrolled in this course.")
+            return render(request, "kura/accounts/enrollment_create.html", {"form": form}, status=400)
+
         log_security_event(request, "enrollment.created", {"course_id": course.id, "student_id": student.id})
         messages.success(request, f"Enrolled {student.email} in {course.code}.")
         return redirect("kura:enrollment_list")
 
-    return render(request, "kura/accounts/enrollment_create.html", {"form": form})
+    if request.method == "POST":
+        log_invalid_form(request, form)
+
+    return render(
+        request,
+        "kura/accounts/enrollment_create.html",
+        {"form": form},
+        status=400 if request.method == "POST" else 200,
+    )
 
 
 @login_required
 def enrollment_drop_view(request, enrollment_id):
-    """
-    Drops a student from a course, recording who dropped them and preserving history.
+    """Drop a student from a course, recording who dropped them and preserving history.
     Who can use it: Academic registrar.
     Security: Registrar only; POST only; records dropped_by and dropped_at.
-"""
+    """
     if request.method != "POST":
         return HttpResponseNotAllowed(["POST"])
 
@@ -2688,18 +3737,15 @@ def enrollment_drop_view(request, enrollment_id):
     return redirect("kura:enrollment_list")
 
 
-# ==========================================
 # Courses & content management
-# ==========================================
 
 
 @login_required
 def course_list_view(request):
-    """
-    Displays the course catalog according to the user's role.
+    """Show the course catalog according to the user's role.
     Who can use it: Students (enrolled published), Staff (assigned), Department heads (departmental).
     Security: Filtered by user permissions; students only see published courses they are enrolled in.
-"""
+    """
     # Administrators manage course metadata across all departments, including drafts.
     is_admin = is_admin_course_manager(request.user)
     if is_admin:
@@ -2772,11 +3818,10 @@ def course_list_view(request):
 
 @login_required
 def admin_course_create_view(request):
-    """
-    Creates a draft course in any department.
+    """Create a draft course in any department.
     Who can use it: Administrators.
     Security: Checks the Admin role and validates all fields with a Django form.
-"""
+    """
     # Do not let other roles use this institution-wide course form.
     if not is_admin_course_manager(request.user):
         raise PermissionDenied
@@ -2791,16 +3836,20 @@ def admin_course_create_view(request):
         log_security_event(request, "admin.course.created", {"course_id": course.id})
         messages.success(request, "Course draft created.")
         return redirect("kura:course_detail", course_id=course.id)
-    return render(request, "kura/courses/admin_course_form.html", {"form": form, "editing": False})
+    return render(
+        request,
+        "kura/courses/admin_course_form.html",
+        {"form": form, "editing": False},
+        status=400 if request.method == "POST" else 200,
+    )
 
 
 @login_required
 def admin_course_edit_view(request, course_id):
-    """
-    Edits course details in any department.
+    """Edits course details in any department.
     Who can use it: Administrators.
     Security: Checks the Admin role and limits changes to the form's allowed fields.
-"""
+    """
     # The Admin role is required before looking up the course.
     if not is_admin_course_manager(request.user):
         raise PermissionDenied
@@ -2813,28 +3862,34 @@ def admin_course_edit_view(request, course_id):
         log_security_event(request, "admin.course.edited", {"course_id": course.id})
         messages.success(request, "Course updated.")
         return redirect("kura:course_detail", course_id=course.id)
-    return render(request, "kura/courses/admin_course_form.html", {"form": form, "editing": True, "course": course})
+    return render(
+        request,
+        "kura/courses/admin_course_form.html",
+        {"form": form, "editing": True, "course": course},
+        status=400 if request.method == "POST" else 200,
+    )
 
 
 @login_required
 def course_create_view(request):
-    """
-    Allows a Department Head to draft a new course in their department.
+    """Allow a Department Head to draft a new course in one of their departments (P13).
     Who can use it: Department Heads.
-    Security: Checks Department Head role and restricts course to their department.
-"""
+    Security: Checks Department Head role and restricts course department choices to
+    departments headed by request.user.
+    """
     if not has_role(request.user, "Department head"):
         raise PermissionDenied
 
-    department = Department.objects.filter(head_user=request.user).first()
-    if not department:
+    head_departments = Department.objects.filter(head_user=request.user).order_by("name")
+    if not head_departments.exists():
         messages.error(request, "You are not assigned as head of any department.")
         return redirect("kura:course_list")
 
-    form = CourseCreateForm(request.POST or None)
+    form = CourseCreateForm(request.POST or None, head_departments=head_departments)
 
     if request.method == "POST" and form.is_valid():
-        Course.objects.create(
+        department = form.cleaned_data["department"]
+        course = Course.objects.create(
             department=department,
             code=form.cleaned_data["code"],
             title=form.cleaned_data["title"],
@@ -2844,19 +3899,24 @@ def course_create_view(request):
             created_by=request.user,
             is_published=False,
         )
+        log_security_event(request, "course.created", {"course_id": course.id})
         messages.success(request, f"Course {form.cleaned_data['code']} created as draft.")
         return redirect("kura:course_list")
 
-    return render(request, "kura/courses/course_create.html", {"form": form, "department": department})
+    return render(
+        request,
+        "kura/courses/course_create.html",
+        {"form": form, "department": head_departments.first(), "head_departments": head_departments},
+        status=400 if request.method == "POST" else 200,
+    )
 
 
 @login_required
 def course_detail_view(request, course_id):
-    """
-    Displays course curriculum modules, sections, and learning materials.
+    """Show course curriculum modules, sections, and learning materials.
     Who can use it: Enrolled students (published only, matching target level), assigned staff, department heads.
     Security: checks course access and filters students to visible modules and released items at their level.
-"""
+    """
     # Registrars cannot open instructional content, even with another role.
     if has_role(request.user, "Registrar"):
         raise PermissionDenied
@@ -2942,9 +4002,12 @@ def course_detail_view(request, course_id):
     # Load course staff assignments.
     staff_assignments = CourseStaff.objects.filter(course=course).select_related("user")
 
-    # Check instructor authority to assign TAs (lead and co-instructors).
+    # Check instructor authority to assign TAs (lead and co-instructors) and manage schedules/assessments.
     is_lead = is_lead_instructor(request.user, course)
-    can_assign_ta = is_course_instructor(request.user, course)
+    is_instructor = is_course_instructor(request.user, course)
+    can_assign_ta = is_instructor
+    can_manage_schedules = is_instructor or is_head
+    can_author_assessments = is_instructor or is_head
     course_schedules = Schedule.objects.filter(course=course).select_related("instructor").order_by("day", "start_time")
     enrolled_count = Enrollment.objects.filter(course=course, status=EnrollmentStatus.ACTIVE).count()
     grade_summary = None
@@ -3000,17 +4063,18 @@ def course_detail_view(request, course_id):
         "is_staff": is_staff,
         "is_lead": is_lead,
         "can_assign_ta": can_assign_ta,
+        "can_manage_schedules": can_manage_schedules,
+        "can_author_assessments": can_author_assessments,
     }
     return render(request, "kura/courses/course_detail.html", context)
 
 
 @login_required
 def course_publish_toggle_view(request, course_id):
-    """
-    Publishes or unpublishes a course in the department catalog.
+    """Publish or unpublish a course in the department catalog.
     Who can use it: Department Heads.
     Security: Restricts action to Department Head of the course's department; POST only.
-"""
+    """
     if request.method != "POST":
         return HttpResponseNotAllowed(["POST"])
 
@@ -3036,23 +4100,22 @@ def course_publish_toggle_view(request, course_id):
         event_name = "admin.course.published"
     else:
         event_name = "admin.course.unpublished"
-    log_security_event(request, event_name, {"course_id": course.id})
+    log_security_event(request, event_name, {"course_id": course.id, "is_published": course.is_published})
     return redirect("kura:course_detail", course_id=course.id)
 
 
 @login_required
 def course_staff_assign_view(request, course_id):
-    """
-    Assigns a lead instructor or co-instructor to a departmental course.
+    """Assigns a lead instructor or co-instructor to a departmental course.
     Who can use it: Department Heads.
     Security: Department Head of the course's department only; auto-grants grade release for lead.
-"""
+    """
     course = get_object_or_404(Course, id=course_id)
 
     if not is_department_head(request.user, course.department):
         raise PermissionDenied
 
-    form = CourseStaffAssignForm(request.POST or None)
+    form = CourseStaffAssignForm(request.POST or None, department=course.department)
 
     if request.method == "POST" and form.is_valid():
         user = form.cleaned_data["user"]
@@ -3086,16 +4149,20 @@ def course_staff_assign_view(request, course_id):
         messages.success(request, f"Assigned {user.email} as {staff_role} in {course.code}.")
         return redirect("kura:course_detail", course_id=course.id)
 
-    return render(request, "kura/courses/staff_assign.html", {"form": form, "course": course})
+    return render(
+        request,
+        "kura/courses/staff_assign.html",
+        {"form": form, "course": course},
+        status=400 if request.method == "POST" else 200,
+    )
 
 
 @login_required
 def course_ta_assign_view(request, course_id):
-    """
-    Assigns a teaching assistant to an instructor's course.
+    """Assigns a teaching assistant to an instructor's course.
     Who can use it: Instructors assigned to the course and Department Heads.
     Security: TAs never receive can_release_grades authority.
-"""
+    """
     course = get_object_or_404(Course, id=course_id)
 
     # Only an assigned instructor or the department head may assign teaching assistants.
@@ -3103,7 +4170,7 @@ def course_ta_assign_view(request, course_id):
     if is_admin_course_manager(request.user) or not (instructor or is_department_head(request.user, course.department)):
         raise PermissionDenied
 
-    form = TAAssignForm(request.POST or None)
+    form = TAAssignForm(request.POST or None, department=course.department)
 
     if request.method == "POST" and form.is_valid():
         user = form.cleaned_data["user"]
@@ -3118,19 +4185,28 @@ def course_ta_assign_view(request, course_id):
                 "assigned_by": request.user,
             },
         )
+        log_security_event(
+            request,
+            "admin.ta.assigned",
+            {"course_id": course.id, "target_user_id": user.id},
+        )
         messages.success(request, f"Assigned {user.email} as Teaching Assistant.")
         return redirect("kura:course_detail", course_id=course.id)
 
-    return render(request, "kura/courses/ta_assign.html", {"form": form, "course": course})
+    return render(
+        request,
+        "kura/courses/ta_assign.html",
+        {"form": form, "course": course},
+        status=400 if request.method == "POST" else 200,
+    )
 
 
 @login_required
 def module_create_view(request, course_id):
-    """
-    Creates a curriculum module with optional academic target levels.
+    """Create a curriculum module with optional academic target levels.
     Who can use it: Course instructors and Department Heads.
     Security: Restricted to authorized course staff and department head.
-"""
+    """
     # Admins and Registrars cannot access instructional content or grades.
     if not can_access_learning_records(request.user):
         raise PermissionDenied
@@ -3164,19 +4240,24 @@ def module_create_view(request, course_id):
             for level in target_levels:
                 ModuleTargetLevel.objects.create(module=module, target_level=level)
 
+        log_security_event(request, "course.module.created", {"module_id": module.id, "course_id": course.id})
         messages.success(request, f"Module '{title}' created successfully.")
         return redirect("kura:course_detail", course_id=course.id)
 
-    return render(request, "kura/courses/module_create.html", {"form": form, "course": course})
+    return render(
+        request,
+        "kura/courses/module_create.html",
+        {"form": form, "course": course},
+        status=400 if request.method == "POST" else 200,
+    )
 
 
 @login_required
 def module_delete_view(request, module_id):
-    """
-    Deletes a module only when it has no student attempts or attendance records.
+    """Delete a module only when it has no student attempts or attendance records.
     Who can use it: Assigned staff and the department head, except Admins.
     Security: POST, confirmation, course permission, row locks, and deletion logging.
-"""
+    """
     # Admins and Registrars cannot access instructional content or grades.
     if not can_access_learning_records(request.user):
         raise PermissionDenied
@@ -3213,11 +4294,10 @@ def module_delete_view(request, module_id):
 
 @login_required
 def module_edit_view(request, module_id):
-    """
-    Edits a module and its target levels.
+    """Edit a module and its target levels.
     Who can use it: Assigned staff and the department head, except Admins.
     Security: Checks the exact course and validates changes before saving atomically.
-"""
+    """
     # Admins and Registrars cannot access instructional content or grades.
     if not can_access_learning_records(request.user):
         raise PermissionDenied
@@ -3255,18 +4335,23 @@ def module_edit_view(request, module_id):
                     assessment, "assessment-new", f"New {assessment.get_component_type_display()}: {assessment.title}",
                     "A new assessment has been published in one of your courses.",
                 )
+        log_security_event(request, "course.module.edited", {"module_id": module.id, "course_id": course.id})
         messages.success(request, "Module updated.")
         return redirect("kura:course_detail", course_id=course.id)
-    return render(request, "kura/courses/module_create.html", {"form": form, "course": course, "editing": True})
+    return render(
+        request,
+        "kura/courses/module_create.html",
+        {"form": form, "course": course, "editing": True},
+        status=400 if request.method == "POST" else 200,
+    )
 
 
 @login_required
 def section_edit_view(request, section_id):
-    """
-    Edits a section's title and type.
+    """Edits a section's title and type.
     Who can use it: Assigned staff and the department head, except Admins.
     Security: Checks the exact course and accepts changes only from a validated POST.
-"""
+    """
     # Admins and Registrars cannot access instructional content or grades.
     if not can_access_learning_records(request.user):
         raise PermissionDenied
@@ -3285,20 +4370,27 @@ def section_edit_view(request, section_id):
         section.title = form.cleaned_data["title"]
         section.section_type = form.cleaned_data["section_type"]
         section.save(update_fields=["title", "section_type"])
+        log_security_event(
+            request,
+            "course.section.edited",
+            {"section_id": section.id, "module_id": section.module_id},
+        )
         messages.success(request, "Section updated.")
         return redirect("kura:course_detail", course_id=course.id)
     return render(
-        request, "kura/courses/section_create.html", {"form": form, "module": section.module, "editing": True}
+        request,
+        "kura/courses/section_create.html",
+        {"form": form, "module": section.module, "editing": True},
+        status=400 if request.method == "POST" else 200,
     )
 
 
 @login_required
 def section_create_view(request, module_id):
-    """
-    Creates a section grouping within a curriculum module.
+    """Create a section grouping within a curriculum module.
     Who can use it: Course instructors and Department Heads.
     Security: Checks course staff assignment on the module's course.
-"""
+    """
     # Admins and Registrars cannot access instructional content or grades.
     if not can_access_learning_records(request.user):
         raise PermissionDenied
@@ -3315,24 +4407,33 @@ def section_create_view(request, module_id):
     form = ModuleSectionForm(request.POST or None)
 
     if request.method == "POST" and form.is_valid():
-        ModuleSection.objects.create(
+        section = ModuleSection.objects.create(
             module=module,
             title=form.cleaned_data["title"],
             section_type=form.cleaned_data["section_type"],
         )
+        log_security_event(
+            request,
+            "course.section.created",
+            {"section_id": section.id, "module_id": module.id},
+        )
         messages.success(request, f"Section '{form.cleaned_data['title']}' created.")
         return redirect("kura:course_detail", course_id=course.id)
 
-    return render(request, "kura/courses/section_create.html", {"form": form, "module": module})
+    return render(
+        request,
+        "kura/courses/section_create.html",
+        {"form": form, "module": module},
+        status=400 if request.method == "POST" else 200,
+    )
 
 
 @login_required
 def section_delete_view(request, section_id):
-    """
-    Deletes an empty section or hides one containing assessment attempts.
+    """Delete an empty section or hide one containing assessment attempts.
     Who can use it: Assigned course staff and the department head, except Admins.
     Security: POST, confirmation, course permission, row locks, and an audit log.
-"""
+    """
     # Admins and Registrars cannot access instructional content or grades.
     if not can_access_learning_records(request.user):
         raise PermissionDenied
@@ -3369,11 +4470,10 @@ def section_delete_view(request, section_id):
 
 @login_required
 def section_visibility_toggle_view(request, section_id):
-    """
-    Hides or releases a section without deleting its contents.
+    """Hide or release a section without deleting its contents.
     Who can use it: Assigned course staff and the department head, except Admins.
     Security: POST only, checks the exact course and preserves assessment attempts.
-"""
+    """
     # Admins and Registrars cannot access instructional content or grades.
     if not can_access_learning_records(request.user):
         raise PermissionDenied
@@ -3397,11 +4497,10 @@ def section_visibility_toggle_view(request, section_id):
 
 @login_required
 def item_edit_view(request, item_id):
-    """
-    Edits a learning item while preserving existing attachments.
+    """Edits a learning item while preserving existing attachments.
     Who can use it: Assigned staff and the department head, except Admins.
     Security: Checks the course, cleans Markdown, and validates optional uploads atomically.
-"""
+    """
     # Admins and Registrars cannot access instructional content or grades.
     if not can_access_learning_records(request.user):
         raise PermissionDenied
@@ -3427,7 +4526,12 @@ def item_edit_view(request, item_id):
                 item.released_at = form.cleaned_data["released_at"]
                 item.save(update_fields=["title", "content_body", "released_at"])
                 if form.cleaned_data["file"]:
-                    stored = validate_and_save_upload(form.cleaned_data["file"], request.user)
+                    stored = validate_and_save_upload(
+                        form.cleaned_data["file"],
+                        request.user,
+                        request=request,
+                        log_context={"context": "section_item", "item_id": item.id},
+                    )
                     SectionItemFile.objects.create(section_item=item, file=stored)
         except ValidationError as error:
             if hasattr(error, "message"):
@@ -3436,18 +4540,27 @@ def item_edit_view(request, item_id):
                 error_message = str(error)
             messages.error(request, error_message)
         else:
+            log_security_event(
+                request,
+                "course.item.edited",
+                {"item_id": item.id, "section_id": section.id, "is_visible": item.is_visible},
+            )
             messages.success(request, "Item updated.")
             return redirect("kura:course_detail", course_id=course.id)
-    return render(request, "kura/courses/item_create.html", {"form": form, "section": section, "editing": True})
+    return render(
+        request,
+        "kura/courses/item_create.html",
+        {"form": form, "section": section, "editing": True},
+        status=400 if request.method == "POST" else 200,
+    )
 
 
 @login_required
 def item_delete_view(request, item_id):
-    """
-    Deletes a learning item after confirmation.
+    """Delete a learning item after confirmation.
     Who can use it: Assigned staff and the department head, except Admins.
     Security: POST only, checks course permission and confirmation, and logs deletion.
-"""
+    """
     # Admins and Registrars cannot access instructional content or grades.
     if not can_access_learning_records(request.user):
         raise PermissionDenied
@@ -3473,11 +4586,10 @@ def item_delete_view(request, item_id):
 
 @login_required
 def item_create_view(request, section_id):
-    """
-    Authors a section item, sanitizes rich text via nh3, and attaches an optional file.
+    """Create a section item, sanitize its rich text with nh3 and attach an optional file.
     Who can use it: Assigned Instructors and Teaching Assistants, and the course's Department Head.
     Security: checks course access, sanitizes rich text against XSS, and validates uploaded files.
-"""
+    """
     # Admins and Registrars cannot access instructional content or grades.
     if not can_access_learning_records(request.user):
         raise PermissionDenied
@@ -3516,7 +4628,12 @@ def item_create_view(request, section_id):
             # If a file was attached, validate and save it.
             if uploaded_file:
                 try:
-                    stored_file = validate_and_save_upload(uploaded_file, request.user)
+                    stored_file = validate_and_save_upload(
+                        uploaded_file,
+                        request.user,
+                        request=request,
+                        log_context={"context": "section_item", "item_id": item.id},
+                    )
                     SectionItemFile.objects.create(section_item=item, file=stored_file)
                 except ValidationError as e:
                     if hasattr(e, "message"):
@@ -3528,21 +4645,30 @@ def item_create_view(request, section_id):
         # Show the error after leaving the rolled-back transaction.
         if upload_error:
             messages.error(request, upload_error)
-            return render(request, "kura/courses/item_create.html", {"form": form, "section": section})
+            return render(request, "kura/courses/item_create.html", {"form": form, "section": section}, status=400)
 
+        log_security_event(
+            request,
+            "course.item.created",
+            {"item_id": item.id, "section_id": section.id, "is_visible": item.is_visible},
+        )
         messages.success(request, f"Item '{title}' created hidden. Release it when ready.")
         return redirect("kura:course_detail", course_id=course.id)
 
-    return render(request, "kura/courses/item_create.html", {"form": form, "section": section})
+    return render(
+        request,
+        "kura/courses/item_create.html",
+        {"form": form, "section": section},
+        status=400 if request.method == "POST" else 200,
+    )
 
 
 @login_required
 def item_preview_view(request, section_id):
-    """
-    Previews Markdown for an item in a course section.
+    """Previews Markdown for an item in a course section.
     Who can use it: Assigned instructors and TAs, and the department head.
     Security: Requires POST and CSRF, validates text, checks course access, and cleans HTML.
-"""
+    """
     # Admins and Registrars cannot access instructional content or grades.
     if not can_access_learning_records(request.user):
         raise PermissionDenied
@@ -3570,11 +4696,10 @@ def item_preview_view(request, section_id):
 
 @login_required
 def item_visibility_toggle_view(request, item_id):
-    """
-    Hides a section item or releases it for students.
+    """Hide a section item or release it for students.
     Who can use it: Instructors and Teaching Assistants assigned to the course, and its Department Head.
     Security: POST only; checks staff assignment or department ownership for this exact item.
-"""
+    """
     # Admins and Registrars cannot access instructional content or grades.
     if not can_access_learning_records(request.user):
         raise PermissionDenied
@@ -3601,6 +4726,11 @@ def item_visibility_toggle_view(request, item_id):
     # Flip the saved state and tell the staff member what happened.
     item.is_visible = not item.is_visible
     item.save(update_fields=["is_visible"])
+    log_security_event(
+        request,
+        "course.item.visibility_changed",
+        {"item_id": item.id, "section_id": item.section_id, "is_visible": item.is_visible},
+    )
     if item.is_visible:
         status_message = "released"
     else:
@@ -3611,11 +4741,10 @@ def item_visibility_toggle_view(request, item_id):
 
 @login_required
 def file_download_view(request, course_id, file_id):
-    """
-    Permission-checked view for downloading course material files.
+    """Permission-checked view for downloading course material files.
     Who can use it: Enrolled students with matching academic level, assigned staff, department heads.
     Security: checks course and item release access, prevents IDOR, and uses safe download headers.
-"""
+    """
     # Admins and Registrars cannot access instructional content or grades.
     if not can_access_learning_records(request.user):
         raise PermissionDenied
@@ -3662,18 +4791,15 @@ def file_download_view(request, course_id, file_id):
     return create_download_response(stored_file)
 
 
-# ==========================================
 # Schedules & attendance
-# ==========================================
 
 
 @login_required
 def schedule_list_view(request):
-    """
-    Displays the academic meeting schedule and timetable.
+    """Show the academic meeting schedule and timetable.
     Who can use it: Students (enrolled courses), Staff (assigned courses), Department Heads.
     Security: Only shows meeting slots for courses the user is permitted to see.
-"""
+    """
     if has_role(request.user, "Department head"):
         dept_ids = Department.objects.filter(head_user=request.user).values_list("id", flat=True)
         schedules = Schedule.objects.filter(course__department_id__in=dept_ids)
@@ -3721,7 +4847,7 @@ def schedule_list_view(request):
     schedule_list = list(schedules)
     for schedule in schedule_list:
         schedule.can_manage = not is_admin and (
-            is_course_staff(request.user, schedule.course)
+            is_course_instructor(request.user, schedule.course)
             or (is_head and schedule.course.department_id in headed_department_ids)
         )
         if schedule.day in day_groups:
@@ -3748,20 +4874,19 @@ def schedule_list_view(request):
 
 @login_required
 def schedule_create_view(request, course_id):
-    """
-    Creates a recurring meeting schedule for a course.
+    """Create a recurring meeting schedule for a course.
     Who can use it: Course instructors and Department Heads.
-    Security: Enforces course staff assignment; validates end_time > start_time.
-"""
+    Security: Enforces instructor or department head authority; validates end_time > start_time.
+    """
     course = get_object_or_404(Course, id=course_id)
 
-    if not (is_course_staff(request.user, course) or is_department_head(request.user, course.department)):
+    if not (is_course_instructor(request.user, course) or is_department_head(request.user, course.department)):
         raise PermissionDenied
 
     form = ScheduleForm(request.POST or None)
 
     if request.method == "POST" and form.is_valid():
-        Schedule.objects.create(
+        schedule = Schedule.objects.create(
             course=course,
             instructor=form.cleaned_data["instructor"],
             session_type=form.cleaned_data["session_type"],
@@ -3773,25 +4898,34 @@ def schedule_create_view(request, course_id):
             recurrence_end=form.cleaned_data["recurrence_end"],
             created_by=request.user,
         )
+        log_security_event(
+            request,
+            "course.schedule.created",
+            {"schedule_id": schedule.id, "course_id": course.id},
+        )
         messages.success(request, f"Class schedule created for {course.code}.")
         return redirect("kura:course_detail", course_id=course.id)
 
-    return render(request, "kura/attendance/schedule_create.html", {"form": form, "course": course})
+    return render(
+        request,
+        "kura/attendance/schedule_create.html",
+        {"form": form, "course": course},
+        status=400 if request.method == "POST" else 200,
+    )
 
 
 @login_required
 def schedule_edit_view(request, schedule_id):
+    """Edits a recurring course schedule.
+    Who can use it: Course instructors and the department head, except Admins.
+    Security: Checks instructor/head authority on the exact course and validates every field before saving.
     """
-    Edits a recurring course schedule.
-    Who can use it: Assigned staff and the department head, except Admins.
-    Security: Checks the exact course and validates every field before saving.
-"""
-    # Only authorized staff may edit this course's schedule.
+    # Only course instructors or the department head may edit this course's schedule.
     if is_admin_course_manager(request.user):
         raise PermissionDenied
     schedule = get_object_or_404(Schedule.objects.select_related("course__department"), id=schedule_id)
     course = schedule.course
-    if not (is_course_staff(request.user, course) or is_department_head(request.user, course.department)):
+    if not (is_course_instructor(request.user, course) or is_department_head(request.user, course.department)):
         raise PermissionDenied
     initial = {
         "instructor": schedule.instructor_id,
@@ -3815,18 +4949,27 @@ def schedule_edit_view(request, schedule_id):
         schedule.recurrence_start = form.cleaned_data["recurrence_start"]
         schedule.recurrence_end = form.cleaned_data["recurrence_end"]
         schedule.save()
+        log_security_event(
+            request,
+            "course.schedule.edited",
+            {"schedule_id": schedule.id, "course_id": course.id},
+        )
         messages.success(request, "Schedule updated.")
         return redirect("kura:schedule_list")
-    return render(request, "kura/attendance/schedule_create.html", {"form": form, "course": course, "editing": True})
+    return render(
+        request,
+        "kura/attendance/schedule_create.html",
+        {"form": form, "course": course, "editing": True},
+        status=400 if request.method == "POST" else 200,
+    )
 
 
 @login_required
 def schedule_delete_view(request, schedule_id):
+    """Delete a schedule without deleting attendance sessions.
+    Who can use it: Course instructors and the department head, except Admins.
+    Security: Requires POST, confirmation, instructor/head permission, and deletion logging.
     """
-    Deletes a schedule without deleting attendance sessions.
-    Who can use it: Assigned staff and the department head, except Admins.
-    Security: Requires POST, confirmation, course permission, and deletion logging.
-"""
     # Verify permission and require confirmation before changing the schedule.
     if is_admin_course_manager(request.user):
         raise PermissionDenied
@@ -3834,7 +4977,7 @@ def schedule_delete_view(request, schedule_id):
         return HttpResponseNotAllowed(["POST"])
     schedule = get_object_or_404(Schedule.objects.select_related("course__department"), id=schedule_id)
     course = schedule.course
-    if not (is_course_staff(request.user, course) or is_department_head(request.user, course.department)):
+    if not (is_course_instructor(request.user, course) or is_department_head(request.user, course.department)):
         raise PermissionDenied
     if not DeleteConfirmationForm(request.POST).is_valid():
         messages.error(request, "Confirm schedule deletion first.")
@@ -3848,15 +4991,15 @@ def schedule_delete_view(request, schedule_id):
 
 @login_required
 def attendance_session_start_view(request, module_id):
+    """Start a live attendance check-in session with a rotating passcode and QR code.
+    Who can use it: Course instructors and Teaching Assistants (not Department Heads).
+    Security: Server generates random 6-character passcode and stores only its keyed HMAC-SHA256 digest.
     """
-    Launches a live attendance check-in session with a rotating passcode and QR code.
-    Who can use it: Course instructors and Teaching Assistants.
-    Security: Server generates random 6-character passcode and stores only its SHA-256 hash.
-"""
     module = get_object_or_404(Module.objects.select_related("course"), id=module_id)
     course = module.course
 
-    if not (is_course_staff(request.user, course) or is_department_head(request.user, course.department)):
+    # Only assigned course instructors or teaching assistants may launch attendance (O1).
+    if not is_course_staff(request.user, course):
         raise PermissionDenied
 
     form = AttendanceSessionStartForm(request.POST or None)
@@ -3865,9 +5008,9 @@ def attendance_session_start_view(request, module_id):
         title = form.cleaned_data["title"]
         duration = form.cleaned_data["duration_minutes"]
 
-        # Generate a random 6-character passcode.
+        # Generate a random 6-character passcode and store only its keyed HMAC-SHA256 digest.
         raw_passcode = secrets.token_hex(3).upper()
-        passcode_hash = hashlib.sha256(raw_passcode.encode("utf-8")).hexdigest()
+        passcode_hash = hash_attendance_passcode(raw_passcode)
         expires_at = timezone.now() + timezone.timedelta(minutes=duration)
 
         session = ModuleAttendanceSession.objects.create(
@@ -3882,19 +5025,28 @@ def attendance_session_start_view(request, module_id):
         # Store raw passcode in request session temporarily to display on projector screen.
         request.session[f"session_passcode_{session.id}"] = raw_passcode
 
+        log_security_event(
+            request,
+            "attendance.session_started",
+            {"session_id": session.id, "module_id": module.id},
+        )
         messages.success(request, f"Attendance roll started for {title}.")
         return redirect("kura:attendance_session_detail", session_id=session.id)
 
-    return render(request, "kura/attendance/session_start.html", {"form": form, "module": module})
+    return render(
+        request,
+        "kura/attendance/session_start.html",
+        {"form": form, "module": module},
+        status=400 if request.method == "POST" else 200,
+    )
 
 
 @login_required
 def attendance_session_detail_view(request, session_id):
-    """
-    Displays live attendance roll for staff, including active passcode and QR code.
+    """Show live attendance roll for staff, including active passcode and QR code.
     Who can use it: Course staff and Department Heads.
     Security: Live roll monitor displaying real-time check-in records.
-"""
+    """
     session = get_object_or_404(
         ModuleAttendanceSession.objects.select_related("module__course__department"),
         id=session_id,
@@ -3946,6 +5098,7 @@ def attendance_session_detail_view(request, session_id):
         .order_by("email")
     )
 
+    can_manage_attendance = is_course_staff(request.user, course)
     context = {
         "session": session,
         "is_live": is_live,
@@ -3953,62 +5106,82 @@ def attendance_session_detail_view(request, session_id):
         "qr_code_url": qr_code_data_uri,
         "records": records,
         "manual_form": manual_form,
+        "can_manage_attendance": can_manage_attendance,
     }
     return render(request, "kura/attendance/session_detail.html", context)
 
 
 @login_required
 def attendance_session_close_view(request, session_id):
-    """
-    Closes an active attendance check-in session immediately.
-    Who can use it: Course staff and Department Heads.
+    """Close an active attendance check-in session immediately.
+    Who can use it: Course instructors and Teaching Assistants (not Department Heads).
     Security: POST only; marks is_active=False.
-"""
+    """
     if request.method != "POST":
         return HttpResponseNotAllowed(["POST"])
 
     session = get_object_or_404(ModuleAttendanceSession.objects.select_related("module__course"), id=session_id)
     course = session.module.course
 
-    if not (is_course_staff(request.user, course) or is_department_head(request.user, course.department)):
+    if not is_course_staff(request.user, course):
         raise PermissionDenied
 
     session.is_active = False
     session.save(update_fields=["is_active"])
 
+    log_security_event(
+        request,
+        "attendance.session_closed",
+        {"session_id": session.id, "module_id": session.module_id},
+    )
     messages.success(request, f"Attendance roll closed for {session.title}.")
     return redirect("kura:attendance_session_detail", session_id=session.id)
 
 
 @login_required
 def student_checkin_view(request, session_id):
-    """
-    Student attendance check-in using a dynamic passcode or QR scan.
+    """Student attendance check-in using a dynamic passcode or QR scan.
     Who can use it: Enrolled students.
     Security: Validates passcode hash, expiry, enrollment, single check-in, and sets method on server.
-"""
+    """
     session = get_object_or_404(
         ModuleAttendanceSession.objects.select_related("module__course"),
         id=session_id,
     )
     course = session.module.course
 
-    # Verify student is actively enrolled in the course.
+    # Verify student is actively enrolled and permitted to see this module.
     if not is_enrolled(request.user, course):
         raise PermissionDenied
+    if not student_can_see_module(request.user, course, session.module):
+        raise PermissionDenied
+
+    # Check if passcode was provided in QR code URL query parameter.
+    qr_code_param = request.GET.get("code")
+    checkin_method = AttendanceMethod.QR_CODE if qr_code_param else AttendanceMethod.PASSCODE
 
     # Verify session is currently active and unexpired.
     if not session.is_active or session.expires_at <= timezone.now():
+        log_security_event(
+            request,
+            "attendance.checkin_failed",
+            {"session_id": session.id, "method": checkin_method, "reason": "expired"},
+            logging.WARNING,
+        )
         messages.error(request, "This attendance session is closed or has expired.")
         return redirect("kura:attendance_history")
 
     # Check if student already checked in (enforce one record per student per session).
     if AttendanceRecord.objects.filter(session=session, student=request.user).exists():
+        log_security_event(
+            request,
+            "attendance.checkin_failed",
+            {"session_id": session.id, "method": checkin_method, "reason": "duplicate"},
+            logging.WARNING,
+        )
         messages.warning(request, "You have already checked in for this attendance session.")
         return redirect("kura:attendance_history")
 
-    # Check if passcode was provided in QR code URL query parameter.
-    qr_code_param = request.GET.get("code")
     initial_code = ""
     if qr_code_param:
         initial_code = qr_code_param.strip().upper()
@@ -4019,49 +5192,72 @@ def student_checkin_view(request, session_id):
     if request.method == "POST":
         if form.is_valid():
             submitted_code = form.cleaned_data["passcode"].strip().upper()
-            submitted_hash = hashlib.sha256(submitted_code.encode("utf-8")).hexdigest()
+            submitted_hash = hash_attendance_passcode(submitted_code)
 
-            # Verify passcode matches.
-            if submitted_hash != session.passcode_hash:
+            # Verify passcode matches using constant-time comparison.
+            if not hmac.compare_digest(submitted_hash, session.passcode_hash):
+                log_security_event(
+                    request,
+                    "attendance.checkin_failed",
+                    {"session_id": session.id, "method": checkin_method, "reason": "bad_passcode"},
+                    logging.WARNING,
+                )
                 messages.error(request, "Invalid attendance passcode.")
-                return render(request, "kura/attendance/checkin.html", {"form": form, "session": session})
+                return render(request, "kura/attendance/checkin.html", {"form": form, "session": session}, status=400)
 
             # Server sets check-in method: QR_CODE if scanned via query param, otherwise PASSCODE.
-            if qr_code_param:
-                method = AttendanceMethod.QR_CODE
-            else:
-                method = AttendanceMethod.PASSCODE
+            method = checkin_method
             client_ip = get_client_ip(request)
 
-            # Create attendance record.
-            AttendanceRecord.objects.create(
-                session=session,
-                student=request.user,
-                status=AttendanceStatus.PRESENT,
-                method=method,
-                ip_address=client_ip,
-            )
+            # Create attendance record; handle concurrent duplicate check-in without 500 (P8).
+            try:
+                with transaction.atomic():
+                    AttendanceRecord.objects.create(
+                        session=session,
+                        student=request.user,
+                        status=AttendanceStatus.PRESENT,
+                        method=method,
+                        ip_address=client_ip,
+                    )
+            except IntegrityError:
+                log_security_event(
+                    request,
+                    "attendance.checkin_failed",
+                    {"session_id": session.id, "method": method, "reason": "duplicate"},
+                    logging.WARNING,
+                )
+                messages.warning(request, "You have already checked in for this attendance session.")
+                return redirect("kura:attendance_history")
 
+            log_security_event(
+                request,
+                "attendance.checked_in",
+                {"session_id": session.id, "method": method},
+            )
             messages.success(request, f"Attendance verified for {session.title}!")
             return redirect("kura:attendance_history")
 
-    return render(request, "kura/attendance/checkin.html", {"form": form, "session": session})
+    return render(
+        request,
+        "kura/attendance/checkin.html",
+        {"form": form, "session": session},
+        status=400 if request.method == "POST" else 200,
+    )
 
 
 @login_required
 def attendance_manual_record_view(request, session_id):
-    """
-    Manually logs or adjusts an attendance entry with a required written justification.
-    Who can use it: Course instructors and Teaching Assistants.
+    """Record or adjust attendance manually with a required written reason.
+    Who can use it: Course instructors and Teaching Assistants (not Department Heads).
     Security: Server sets method=manual, records staff ID, and enforces non-empty override_reason.
-"""
+    """
     if request.method != "POST":
         return HttpResponseNotAllowed(["POST"])
 
     session = get_object_or_404(ModuleAttendanceSession.objects.select_related("module__course"), id=session_id)
     course = session.module.course
 
-    if not (is_course_staff(request.user, course) or is_department_head(request.user, course.department)):
+    if not is_course_staff(request.user, course):
         raise PermissionDenied
 
     form = ManualAttendanceForm(request.POST)
@@ -4076,18 +5272,39 @@ def attendance_manual_record_view(request, session_id):
             messages.error(request, "Unable to record attendance for this student.")
             return redirect("kura:attendance_session_detail", session_id=session.id)
 
-        AttendanceRecord.objects.update_or_create(
-            session=session,
-            student=student,
-            defaults={
+        try:
+            with transaction.atomic():
+                AttendanceRecord.objects.update_or_create(
+                    session=session,
+                    student=student,
+                    defaults={
+                        "status": status,
+                        "method": AttendanceMethod.MANUAL,
+                        "recorded_by": request.user,
+                        "override_reason": override_reason,
+                    },
+                )
+        except IntegrityError:
+            AttendanceRecord.objects.filter(session=session, student=student).update(
+                status=status,
+                method=AttendanceMethod.MANUAL,
+                recorded_by=request.user,
+                override_reason=override_reason,
+            )
+        # Never log free-text justification; record only whether one was provided.
+        log_security_event(
+            request,
+            "attendance.manual_recorded",
+            {
+                "session_id": session.id,
+                "student_id": student.id,
                 "status": status,
-                "method": AttendanceMethod.MANUAL,
-                "recorded_by": request.user,
-                "override_reason": override_reason,
+                "has_justification": bool(override_reason.strip()),
             },
         )
         messages.success(request, f"Manual attendance recorded for {student.email}.")
     else:
+        log_invalid_form(request, form)
         messages.error(request, "A written justification reason is required for manual roll entries.")
 
     return redirect("kura:attendance_session_detail", session_id=session.id)
@@ -4095,11 +5312,10 @@ def attendance_manual_record_view(request, session_id):
 
 @login_required
 def attendance_history_view(request):
-    """
-    Displays attendance records.
+    """Show attendance records.
     Who can use it: Students (own records only), Staff (assigned courses).
     Security: IDOR protection; students are strictly restricted to their own attendance entries.
-"""
+    """
     attendance_stats = None
     filter_form = None
     open_sessions = []
@@ -4210,14 +5426,11 @@ def attendance_history_view(request):
     )
 
 
-# ==========================================
 # Assessments, attempts & grading
-# ==========================================
 
 
 def compute_submission_hash(attempt):
-    """
-    Computes the SHA-256 integrity digest for a submitted attempt, including
+    """Compute the SHA-256 integrity digest for a submitted attempt, including
     canonical answers, submission timestamp, and sorted attached file hashes.
     """
     file_hashes = list(
@@ -4231,8 +5444,7 @@ def compute_submission_hash(attempt):
 
 
 def evaluate_attempt(attempt):
-    """
-    Evaluates student assessment responses against the isolated exam answer key.
+    """Evaluate student assessment responses against the isolated exam answer key.
     Auto-grades multiple choice and matching questions; flags essays for manual grading.
     Updates summary_score_json, status, and creates/updates a draft Grade record.
     """
@@ -4240,14 +5452,14 @@ def evaluate_attempt(attempt):
     if attempt.assessment.delivery_mode == AssessmentDeliveryMode.PAPER_SCANNED:
         attempt.status = AttemptStatus.REQUIRES_MANUAL_GRADING
         attempt.summary_score_json = None
+        if not attempt.submission_hash:
+            attempt.submission_hash = compute_submission_hash(attempt)
         attempt.save(update_fields=["status", "summary_score_json", "submitted_at", "submission_hash"])
         return
 
-    # Load the answer key; Vault decrypts it in memory only. If Vault cannot be
-    # reached, the submission is still kept (its time and hash are already set)
-    # and goes to the instructor for manual grading, instead of failing or
-    # being marked as zero.
-    answer_key_obj = ExamAnswerKey.objects.filter(assessment=attempt.assessment).first()
+    # Load the answer key inside service_rls_context so student submits can grade without granting students direct RLS access to exam_answer_keys (W5).
+    with service_rls_context():
+        answer_key_obj = ExamAnswerKey.objects.filter(assessment=attempt.assessment).first()
     answer_key_dict = {}
     if answer_key_obj:
         try:
@@ -4256,6 +5468,8 @@ def evaluate_attempt(attempt):
             log_security_event(None, "assessment.answer_key_unavailable", {"attempt_id": attempt.id}, logging.ERROR)
             attempt.status = AttemptStatus.REQUIRES_MANUAL_GRADING
             attempt.summary_score_json = None
+            if not attempt.submission_hash:
+                attempt.submission_hash = compute_submission_hash(attempt)
             attempt.save(update_fields=["status", "summary_score_json", "submitted_at", "submission_hash"])
             return
 
@@ -4346,18 +5560,21 @@ def evaluate_attempt(attempt):
     }
     validate_attempt_answers_json(attempt.answers_json)
     validate_summary_score_json(attempt.summary_score_json)
+    # Compute submission_hash after answers_json is finalized so stored data verifies cleanly (W6).
+    if not attempt.submission_hash:
+        attempt.submission_hash = compute_submission_hash(attempt)
     attempt.save()
 
-    # If fully auto-graded, create or update a draft grade record and append GradeHistory.
+    # If fully auto-graded, create or update the draft grade for this attempt only so retakes never overwrite an earlier attempt's finalized or released grade (W1).
     if is_fully_graded:
-        existing_grade = Grade.objects.filter(assessment=attempt.assessment, student=attempt.student).first()
+        existing_grade = Grade.objects.select_for_update().filter(attempt=attempt).first()
         old_score = existing_grade.score if existing_grade else None
         old_status = existing_grade.status if existing_grade else None
         grade, created = Grade.objects.update_or_create(
-            assessment=attempt.assessment,
-            student=attempt.student,
+            attempt=attempt,
             defaults={
-                "attempt": attempt,
+                "assessment": attempt.assessment,
+                "student": attempt.student,
                 "score": auto_graded_points,
                 "status": GradeStatus.DRAFT,
             },
@@ -4376,11 +5593,10 @@ def evaluate_attempt(attempt):
 
 @login_required
 def assessment_create_view(request, section_id=None, assessment_id=None):
-    """
-    Creates or edits an assessment and separates questions from its answer key.
+    """Create or edit an assessment and keep its questions separate from the answer key.
     Who can use it: Assigned course staff and the department head, but not Admins.
     Security: Checks the course, locks edits after attempts, and saves the question and key together.
-"""
+    """
     # Admins and Registrars cannot access instructional content or grades.
     if not can_access_learning_records(request.user):
         raise PermissionDenied
@@ -4404,9 +5620,10 @@ def assessment_create_view(request, section_id=None, assessment_id=None):
         )
     course = section.module.course
 
-    if not (is_course_staff(request.user, course) or is_department_head(request.user, course.department)):
+    if not (is_course_instructor(request.user, course) or is_department_head(request.user, course.department)):
         raise PermissionDenied
 
+    legacy_proctor_code = bool(assessment and is_legacy_proctor_code_hash(assessment.proctor_code_hash))
     # Prepare ordinary form fields from the existing assessment and its separate key.
     initial = {}
     initial_questions = [{"type": "multiple_choice", "max_words": 500}]
@@ -4432,8 +5649,7 @@ def assessment_create_view(request, section_id=None, assessment_id=None):
             "autosave_interval_seconds": assessment.settings_json.get("autosave_interval_seconds", 15),
         }
         # Decrypt the saved answer key (in memory only) so the form can show it.
-        # If Vault cannot be reached the edit page is not shown, because saving
-        # it without the old key would wipe the correct answers.
+        # If Vault cannot be reached the edit page is not shown, because saving it without the old key would wipe the correct answers.
         answer_key = ExamAnswerKey.objects.filter(assessment=assessment).first()
         existing_keys = {}
         if answer_key:
@@ -4532,42 +5748,42 @@ def assessment_create_view(request, section_id=None, assessment_id=None):
             if not question_editing_disabled and delivery_mode == AssessmentDeliveryMode.ONLINE:
                 for question_form in question_forms.ordered_forms:
                     index = question_forms.forms.index(question_form)
-                    data = question_form.cleaned_data
-                    if not data or data.get("DELETE"):
+                    question_data = question_form.cleaned_data
+                    if not question_data or question_data.get("DELETE"):
                         continue
                     question_id = f"q_{uuid.uuid4().hex}"
                     question = {
                         "question_id": question_id,
-                        "type": data["type"],
-                        "prompt": data["prompt"],
-                        "points": float(data["points"]),
+                        "type": question_data["type"],
+                        "prompt": question_data["prompt"],
+                        "points": float(question_data["points"]),
                     }
-                    if data["type"] == "multiple_choice":
+                    if question_data["type"] == "multiple_choice":
                         question["options"] = []
                         correct_options = []
                         for number in range(1, 9):
-                            option = data.get(f"option_{number}")
+                            option = question_data.get(f"option_{number}")
                             if option:
                                 option_id = f"opt_{number}"
                                 question["options"].append({"option_id": option_id, "text": option})
-                                if data.get(f"correct_{number}"):
+                                if question_data.get(f"correct_{number}"):
                                     correct_options.append(option_id)
                         answer_keys[question_id] = {
                             "correct_option_ids": correct_options,
-                            "explanation": data.get("explanation", ""),
+                            "explanation": question_data.get("explanation", ""),
                         }
-                    elif data["type"] == "matching":
+                    elif question_data["type"] == "matching":
                         question["left_prompts"] = []
                         question["available_matches"] = []
                         correct_pairs = {}
                         for number in range(1, 9):
-                            if data.get(f"left_{number}"):
+                            if question_data.get(f"left_{number}"):
                                 pair_id = f"pair_{number}"
-                                question["left_prompts"].append({"pair_id": pair_id, "text": data[f"left_{number}"]})
-                                if data[f"right_{number}"] not in question["available_matches"]:
-                                    question["available_matches"].append(data[f"right_{number}"])
-                                correct_pairs[pair_id] = data[f"right_{number}"]
-                        for match in data.get("extra_matches", "").splitlines():
+                                question["left_prompts"].append({"pair_id": pair_id, "text": question_data[f"left_{number}"]})
+                                if question_data[f"right_{number}"] not in question["available_matches"]:
+                                    question["available_matches"].append(question_data[f"right_{number}"])
+                                correct_pairs[pair_id] = question_data[f"right_{number}"]
+                        for match in question_data.get("extra_matches", "").splitlines():
                             match = match.strip()
                             if match and match not in question["available_matches"]:
                                 question["available_matches"].append(match)
@@ -4575,9 +5791,9 @@ def assessment_create_view(request, section_id=None, assessment_id=None):
                         question["available_matches"].sort()
                         answer_keys[question_id] = {"correct_pairs": correct_pairs}
                     else:
-                        question["max_words"] = data["max_words"]
+                        question["max_words"] = question_data["max_words"]
                         criteria = []
-                        for line in data["rubric"].splitlines():
+                        for line in question_data["rubric"].splitlines():
                             if line.strip():
                                 criteria.append({"criterion": line.strip()})
                         # Preserve existing detailed marking criteria when their text was not changed.
@@ -4585,13 +5801,13 @@ def assessment_create_view(request, section_id=None, assessment_id=None):
                         if (
                             assessment
                             and index < len(initial_questions)
-                            and data["rubric"] == initial_questions[index].get("rubric", "")
+                            and question_data["rubric"] == initial_questions[index].get("rubric", "")
                         ):
                             old_id = assessment.questions_json[index].get("question_id")
                             old_rubric = existing_keys.get(old_id, {}).get("tutor_rubric", {})
                             rubric = old_rubric.copy()
                             criteria = old_rubric.get("criteria", criteria)
-                        rubric["max_words"] = data["max_words"]
+                        rubric["max_words"] = question_data["max_words"]
                         rubric["criteria"] = criteria
                         answer_keys[question_id] = {"tutor_rubric": rubric}
                     questions.append(question)
@@ -4611,8 +5827,8 @@ def assessment_create_view(request, section_id=None, assessment_id=None):
             old_dates = None
             if assessment:
                 old_dates = (assessment.opens_at, assessment.due_date)
-            # Encrypt the answer key with Vault before saving anything. If Vault is
-            # down, nothing is saved and the form is shown again with what was typed.
+            # Encrypt the answer key with Vault before saving anything.
+            # If Vault is down, nothing is saved and the form is shown again with what was typed.
             stored_answer_keys = {}
             if not question_editing_disabled:
                 try:
@@ -4632,7 +5848,9 @@ def assessment_create_view(request, section_id=None, assessment_id=None):
                             "assessment": assessment,
                             "questions_locked": questions_locked,
                             "builder_unavailable": builder_unavailable,
+                            "legacy_proctor_code": legacy_proctor_code,
                         },
+                        status=400,
                     )
             with transaction.atomic():
                 if assessment:
@@ -4657,7 +5875,7 @@ def assessment_create_view(request, section_id=None, assessment_id=None):
                     assessment.questions_json = questions
                     assessment.lab_cidr_allowed = form.cleaned_data["lab_cidr_allowed"] or None
                     if raw_proctor:
-                        assessment.proctor_code_hash = hashlib.sha256(raw_proctor.encode("utf-8")).hexdigest()
+                        assessment.proctor_code_hash = hash_proctor_code(raw_proctor)
                 assessment.save()
                 if not question_editing_disabled:
                     ExamAnswerKey.objects.update_or_create(
@@ -4706,17 +5924,18 @@ def assessment_create_view(request, section_id=None, assessment_id=None):
             "assessment": assessment,
             "questions_locked": questions_locked,
             "builder_unavailable": builder_unavailable,
+            "legacy_proctor_code": legacy_proctor_code,
         },
+        status=400 if request.method == "POST" else 200,
     )
 
 
 @login_required
 def assessment_question_form_view(request, section_id):
-    """
-    Returns one blank question card for the assessment builder.
+    """Return one blank question card for the assessment builder.
     Who can use it: Assigned course staff and the department head, but not Admins.
     Security: Checks access to the exact section and validates the form index and type.
-"""
+    """
     # Admins and Registrars cannot access instructional content or grades.
     if not can_access_learning_records(request.user):
         raise PermissionDenied
@@ -4726,7 +5945,7 @@ def assessment_question_form_view(request, section_id):
         raise PermissionDenied
     section = get_object_or_404(ModuleSection.objects.select_related("module__course__department"), id=section_id)
     course = section.module.course
-    if not (is_course_staff(request.user, course) or is_department_head(request.user, course.department)):
+    if not (is_course_instructor(request.user, course) or is_department_head(request.user, course.department)):
         raise PermissionDenied
     if request.method != "GET":
         return HttpResponseNotAllowed(["GET"])
@@ -4753,11 +5972,10 @@ def assessment_question_form_view(request, section_id):
 
 @login_required
 def assessment_delete_view(request, assessment_id):
-    """
-    Deletes an assessment only if no student has started it.
+    """Delete an assessment only if no student has started it.
     Who can use it: Assigned course staff and the department head, except Admins.
     Security: Requires POST, confirmation, course permission, and a lock against new attempts.
-"""
+    """
     # Admins and Registrars cannot access instructional content or grades.
     if not can_access_learning_records(request.user):
         raise PermissionDenied
@@ -4771,7 +5989,7 @@ def assessment_delete_view(request, assessment_id):
         Assessment.objects.select_related("section__module__course__department"), id=assessment_id
     )
     course = assessment.section.module.course
-    if not (is_course_staff(request.user, course) or is_department_head(request.user, course.department)):
+    if not (is_course_instructor(request.user, course) or is_department_head(request.user, course.department)):
         raise PermissionDenied
     if not DeleteConfirmationForm(request.POST).is_valid():
         messages.error(request, "Confirm assessment deletion first.")
@@ -4795,11 +6013,10 @@ def assessment_delete_view(request, assessment_id):
 
 @login_required
 def assessment_detail_view(request, assessment_id):
-    """
-    Displays assessment overview, materials, and student attempt status.
+    """Show assessment overview, materials, and student attempt status.
     Who can use it: Enrolled students, Course staff, Department Heads.
     Security: Restricts view to authorized course members; shows student only their own attempts.
-"""
+    """
     # Admins and Registrars cannot access instructional content or grades.
     if not can_access_learning_records(request.user):
         raise PermissionDenied
@@ -4864,6 +6081,7 @@ def assessment_detail_view(request, assessment_id):
     context = {
         "assessment": assessment,
         "is_staff": is_head or is_staff,
+        "can_author_assessments": is_head or is_course_instructor(request.user, course),
         "is_open": is_open,
         "attempts": attempts,
         "attached_files": attached_files,
@@ -4877,11 +6095,10 @@ def assessment_detail_view(request, assessment_id):
 
 @login_required
 def scanned_paper_staff_upload_view(request, assessment_id):
-    """
-    Submits a scanned script on behalf of an enrolled student for manual marking.
+    """Submit a scanned script on behalf of an enrolled student for manual marking.
     Who can use it: Assigned course staff and the course's department head, not Admins.
     Security: POST and CSRF, validates student enrollment and scanned file type, and saves atomically.
-"""
+    """
     # Admins and Registrars cannot access instructional content or grades.
     if not can_access_learning_records(request.user):
         raise PermissionDenied
@@ -4938,12 +6155,16 @@ def scanned_paper_staff_upload_view(request, assessment_id):
                 )
 
             # Inspect and attach only a PDF or image before sealing the attempt.
-            stored_file = validate_and_save_upload(form.cleaned_data["file"], request.user)
+            stored_file = validate_and_save_upload(
+                form.cleaned_data["file"],
+                request.user,
+                request=request,
+                log_context={"context": "scanned_paper", "attempt_id": attempt.id},
+            )
             if stored_file.mime_type not in {"application/pdf", "image/png", "image/jpeg", "image/gif", "image/webp"}:
                 raise ValidationError("Upload a PDF or image of the scanned paper.")
             AttemptFile.objects.create(attempt=attempt, file=stored_file)
             attempt.submitted_at = timezone.now()
-            attempt.submission_hash = compute_submission_hash(attempt)
             evaluate_attempt(attempt)
     except ValidationError as error:
         if hasattr(error, "message"):
@@ -4965,11 +6186,10 @@ def scanned_paper_staff_upload_view(request, assessment_id):
 
 @login_required
 def attempt_file_download_view(request, attempt_id, file_id):
-    """
-    Downloads a file attached to an assessment attempt.
+    """Downloads a file attached to an assessment attempt.
     Who can use it: The student who submitted it, assigned staff, and the department head.
     Security: Denies Admins and checks the file belongs to this exact authorized attempt.
-"""
+    """
     # Admins and Registrars cannot access instructional content or grades.
     if not can_access_learning_records(request.user):
         raise PermissionDenied
@@ -5007,11 +6227,10 @@ def attempt_file_download_view(request, attempt_id, file_id):
 
 @login_required
 def assessment_file_upload_view(request, assessment_id):
-    """
-    Uploads course material files attached to an assessment.
+    """Upload course material files attached to an assessment.
     Who can use it: Course staff and Department Heads.
     Security: POST only; validates file magic bytes, MIME type, size cap, and hashes.
-"""
+    """
     # Admins and Registrars cannot access instructional content or grades.
     if not can_access_learning_records(request.user):
         raise PermissionDenied
@@ -5029,14 +6248,19 @@ def assessment_file_upload_view(request, assessment_id):
     )
     course = assessment.section.module.course
 
-    if not (is_course_staff(request.user, course) or is_department_head(request.user, course.department)):
+    if not (is_course_instructor(request.user, course) or is_department_head(request.user, course.department)):
         raise PermissionDenied
 
     form = AssessmentFileUploadForm(request.POST, request.FILES)
     if form.is_valid():
         uploaded_file = form.cleaned_data["file"]
         try:
-            stored_file = validate_and_save_upload(uploaded_file, request.user)
+            stored_file = validate_and_save_upload(
+                uploaded_file,
+                request.user,
+                request=request,
+                log_context={"context": "assessment", "assessment_id": assessment.id},
+            )
             AssessmentFile.objects.create(assessment=assessment, file=stored_file)
             messages.success(request, f"Attached {stored_file.original_filename} to assessment.")
         except ValidationError as e:
@@ -5051,11 +6275,10 @@ def assessment_file_upload_view(request, assessment_id):
 
 @login_required
 def assessment_file_download_view(request, assessment_id, file_id):
-    """
-    Downloads files attached to an assessment.
+    """Downloads files attached to an assessment.
     Who can use it: Course staff and enrolled students.
     Security: For exams, students can download only during an active In_Progress attempt.
-"""
+    """
     # Admins and Registrars cannot access instructional content or grades.
     if not can_access_learning_records(request.user):
         raise PermissionDenied
@@ -5111,11 +6334,10 @@ def assessment_file_download_view(request, assessment_id, file_id):
 
 @login_required
 def assessment_attempt_start_view(request, assessment_id):
-    """
-    Initiates a new assessment attempt for an enrolled student.
+    """Start a new assessment attempt for an enrolled student.
     Who can use it: Enrolled students with remaining attempt allowances.
     Security: Validates opening window, max attempts, lab CIDR subnet, and whiteboard proctor code.
-"""
+    """
     # Admins and Registrars cannot access instructional content or grades.
     if not can_access_learning_records(request.user):
         raise PermissionDenied
@@ -5197,7 +6419,10 @@ def assessment_attempt_start_view(request, assessment_id):
                 messages.error(request, "Proctor code is required.")
                 return redirect("kura:assessment_detail", assessment_id=assessment.id)
             submitted_code = form.cleaned_data.get("proctor_code", "").strip()
-            if hashlib.sha256(submitted_code.encode("utf-8")).hexdigest() != assessment.proctor_code_hash:
+            expected_hash = hash_proctor_code(submitted_code)
+            if is_legacy_proctor_code_hash(assessment.proctor_code_hash) or not hmac.compare_digest(
+                expected_hash, assessment.proctor_code_hash
+            ):
                 log_security_event(
                     request,
                     "attempt.start_blocked",
@@ -5225,11 +6450,10 @@ def assessment_attempt_start_view(request, assessment_id):
 
 @login_required
 def assessment_take_view(request, attempt_id):
-    """
-    Renders the live exam interface with server timer countdown and autosave.
+    """Render the live exam interface with server timer countdown and autosave.
     Who can use it: The attempting student.
     Security: Verifies attempt ownership and never changes an attempt on GET.
-"""
+    """
     # Admins and Registrars cannot access instructional content or grades.
     if not can_access_learning_records(request.user):
         raise PermissionDenied
@@ -5301,11 +6525,10 @@ def assessment_take_view(request, attempt_id):
 
 @login_required
 def assessment_autosave_view(request, attempt_id):
-    """
-    Receives periodic background response autosaves via HTMX.
+    """Receive periodic background response autosaves via HTMX.
     Who can use it: The attempting student.
     Security: Enforces server-side deadline; rejects updates if expires_at is passed; tracks focus loss.
-"""
+    """
     # Admins and Registrars cannot access instructional content or grades.
     if not can_access_learning_records(request.user):
         raise PermissionDenied
@@ -5328,14 +6551,13 @@ def assessment_autosave_view(request, attempt_id):
         if not attempt.assessment.section.is_visible:
             raise PermissionDenied
         if attempt.status != AttemptStatus.IN_PROGRESS or timezone.now() >= attempt.expires_at:
-            # This direct 403 bypasses Django's permission-exception handler.
             log_security_event(
                 request,
                 "access.denied",
                 {"reason": "assessment_deadline_expired"},
                 logging.WARNING,
             )
-            return HttpResponseForbidden("Assessment deadline has expired.")
+            return HttpResponse("Assessment deadline has expired.", status=409)
         if lookup.cleaned_data["focus_lost"]:
             attempt.tab_focus_lost_count += 1
             attempt.save(update_fields=["tab_focus_lost_count"])
@@ -5396,11 +6618,10 @@ def assessment_autosave_view(request, attempt_id):
 
 @login_required
 def assessment_attempt_file_upload_view(request, attempt_id):
-    """
-    Uploads a student coursework submission file for an in-progress attempt.
+    """Upload a student coursework submission file for an in-progress attempt.
     Who can use it: The attempting student.
     Security: Validates attempt is active and unexpired; database trigger also locks files on submit.
-"""
+    """
     # Admins and Registrars cannot access instructional content or grades.
     if not can_access_learning_records(request.user):
         raise PermissionDenied
@@ -5425,7 +6646,12 @@ def assessment_attempt_file_upload_view(request, attempt_id):
                 attempt = AssessmentAttempt.objects.select_for_update().get(id=attempt.id, student=request.user)
                 if attempt.status != AttemptStatus.IN_PROGRESS or timezone.now() >= attempt.expires_at:
                     raise ValidationError("Files cannot be uploaded: attempt is closed or deadline has passed.")
-                stored_file = validate_and_save_upload(uploaded_file, request.user)
+                stored_file = validate_and_save_upload(
+                    uploaded_file,
+                    request.user,
+                    request=request,
+                    log_context={"context": "attempt", "attempt_id": attempt.id},
+                )
                 if attempt.assessment.delivery_mode == AssessmentDeliveryMode.PAPER_SCANNED:
                     allowed_scan_types = {"application/pdf", "image/png", "image/jpeg", "image/gif", "image/webp"}
                     if stored_file.mime_type not in allowed_scan_types:
@@ -5446,8 +6672,7 @@ def assessment_attempt_file_upload_view(request, attempt_id):
 
 @login_required
 def assessment_attempt_file_delete_view(request, attempt_id, file_id):
-    """
-    Removes a student submission file from an in-progress assessment attempt.
+    """Remove a student submission file from an in-progress assessment attempt.
     Who can use it: The attempting student.
     Security: POST only; locks attempt and permits deletion only while In_Progress and unexpired.
     """
@@ -5481,11 +6706,10 @@ def assessment_attempt_file_delete_view(request, attempt_id, file_id):
 
 @login_required
 def assessment_submit_view(request, attempt_id):
-    """
-    Submits an assessment attempt, computes submission hash, and triggers auto-grading.
+    """Submit an assessment attempt, compute its submission hash and start auto-grading.
     Who can use it: The attempting student.
     Security: POST only; computes SHA-256 submission hash; locks further changes.
-"""
+    """
     # Admins and Registrars cannot access instructional content or grades.
     if not can_access_learning_records(request.user):
         raise PermissionDenied
@@ -5516,11 +6740,10 @@ def assessment_submit_view(request, attempt_id):
 
         # Seal the attempt and its grade together, capping the time at the deadline.
         attempt.submitted_at = min(timezone.now(), attempt.expires_at)
-        attempt.submission_hash = compute_submission_hash(attempt)
         evaluate_attempt(attempt)
 
-        # Email a receipt: when it was submitted, its integrity hash and the
-        # SHA-256 of each attached file. The student can use it as proof later.
+        # Email a receipt: when it was submitted, its integrity hash and the SHA-256 of each attached file.
+        # The student can use it as proof later.
         receipt_lines = [
             "Hello,",
             "",
@@ -5556,7 +6779,7 @@ def build_question_reviews(attempt):
         q_id = question.get("question_id")
         q_type = question.get("type")
         saved = answers_by_id.get(q_id, {})
-        item = {
+        review = {
             "number": index,
             "type": q_type,
             "prompt": question.get("prompt", ""),
@@ -5565,25 +6788,24 @@ def build_question_reviews(attempt):
         }
         if q_type == "multiple_choice":
             selected_ids = set(saved.get("selected_option_ids", []))
-            item["selected_options"] = [
+            review["selected_options"] = [
                 opt.get("text", "") for opt in question.get("options", []) if opt.get("option_id") in selected_ids
             ]
         elif q_type == "matching":
             match_by_pair = {m.get("pair_id"): m.get("selected_match", "") for m in saved.get("submitted_matches", [])}
-            item["matching_rows"] = [
+            review["matching_rows"] = [
                 {"left": pair.get("text", ""), "selected": match_by_pair.get(pair.get("pair_id"), "")}
                 for pair in question.get("left_prompts", [])
             ]
         else:
-            item["response_text"] = saved.get("response_text", "")
-        reviews.append(item)
+            review["response_text"] = saved.get("response_text", "")
+        reviews.append(review)
     return reviews
 
 
 @login_required
 def attempt_detail_view(request, attempt_id):
-    """
-    Displays completed assessment attempt review and score telemetry.
+    """Show completed assessment attempt review and score telemetry.
     Who can use it: The attempting student, Course staff, Department Heads.
     Security: IDOR protection ensures students cannot inspect other students' attempts.
     """
@@ -5624,6 +6846,13 @@ def attempt_detail_view(request, attempt_id):
             status=GradeStatus.RELEASED,
         ).first()
 
+    if attempt.student_id != request.user.id:
+        log_security_event(
+            request,
+            "record.viewed",
+            {"record_type": "assessment_attempt", "record_id": attempt.id},
+        )
+
     attempt_files = AttemptFile.objects.filter(attempt=attempt).select_related("file")
 
     context = {
@@ -5638,18 +6867,15 @@ def attempt_detail_view(request, attempt_id):
     return render(request, "kura/assessments/attempt_detail.html", context)
 
 
-# ==========================================
 # Grades, appeals & transcripts
-# ==========================================
 
 
 @login_required
 def course_grades_view(request, course_id):
-    """
-    Displays grade rosters and status for course staff and instructors.
+    """Show grade rosters and status for course staff and instructors.
     Who can use it: Course staff and Department Heads (Admins are strictly denied).
     Security: Admins forbidden; restricts access to assigned course staff.
-"""
+    """
     # Admins and Registrars cannot access instructional content or grades.
     if not can_access_learning_records(request.user):
         raise PermissionDenied
@@ -5706,21 +6932,24 @@ def course_grades_view(request, course_id):
         if filter_form.cleaned_data["status"]:
             grades = grades.filter(status=filter_form.cleaned_data["status"])
 
-    # Appeals waiting for a verdict on this course. The review page accepts any
-    # assigned staff member or the department head, the two groups that reach
-    # this view, so the list needs no extra check. Own grades are left out.
-    pending_appeals = (
-        GradeAppeal.objects.filter(
-            grade__assessment__section__module__course=course,
-            status=AppealStatus.PENDING,
-        )
-        .exclude(grade__student=request.user)
-        .select_related("grade__assessment", "grade__student")
-        .order_by("created_at")
+    # Appeals waiting for a verdict on this course.
+    # Only instructors and the department head may inspect appeals (teaching assistants are excluded).
+    can_view_appeals = is_course_instructor(request.user, course) or is_department_head(
+        request.user, course.department
     )
+    pending_appeals = GradeAppeal.objects.none()
+    if can_view_appeals:
+        pending_appeals = (
+            GradeAppeal.objects.filter(
+                grade__assessment__section__module__course=course,
+                status=AppealStatus.PENDING,
+            )
+            .exclude(grade__student=request.user)
+            .select_related("grade__assessment", "grade__student")
+            .order_by("created_at")
+        )
 
-    # Post-release change requests are decided only by this department's head,
-    # and never by the person who raised them (specification: no self-approval).
+    # Post-release change requests are decided only by this department's head, and never by the person who raised them (specification: no self-approval).
     pending_change_requests = GradeChangeRequest.objects.none()
     if is_department_head(request.user, course.department):
         pending_change_requests = (
@@ -5751,14 +6980,14 @@ def course_grades_view(request, course_id):
         "pending_change_requests": pending_change_requests,
         "can_edit_scheme": is_course_instructor(request.user, course)
         or is_department_head(request.user, course.department),
+        "can_calculate_results": is_course_instructor(request.user, course),
     }
     return render(request, "kura/grades/course_grades.html", context)
 
 
 @login_required
 def course_grade_scheme_view(request, course_id):
-    """
-    Sets how much each grade component (coursework, quiz, exam, ...) counts
+    """Set how much each grade component (coursework, quiz, exam, ...) counts
     towards the final course result.
     Who can use it: lead or co-instructors of the course and its department head.
     Security: Admins and Registrars are refused; teaching assistants are refused
@@ -5771,8 +7000,7 @@ def course_grade_scheme_view(request, course_id):
 
     course = get_object_or_404(Course.objects.select_related("department"), id=course_id)
 
-    # Only an instructor of this course or its department head may change the
-    # weights. A TA assignment is not enough (is_course_instructor checks that).
+    # Only an instructor of this course or its department head may change the weights. A TA assignment is not enough (is_course_instructor checks that).
     if not (is_course_instructor(request.user, course) or is_department_head(request.user, course.department)):
         raise PermissionDenied
 
@@ -5783,8 +7011,7 @@ def course_grade_scheme_view(request, course_id):
     form = CourseGradeSchemeForm(request.POST or None, initial=current_weights)
 
     if request.method == "POST" and form.is_valid():
-        # Replace the whole scheme in one transaction so the weights never
-        # add up to anything but 100 in the database.
+        # Replace the whole scheme in one transaction so the weights never add up to anything but 100 in the database.
         with transaction.atomic():
             for component, _ in GradeComponentType.choices:
                 weight = form.cleaned_data[f"weight_{component}"]
@@ -5800,16 +7027,20 @@ def course_grade_scheme_view(request, course_id):
         messages.success(request, "Grade scheme saved. Recalculate final results to apply it.")
         return redirect("kura:course_grades", course_id=course.id)
 
-    return render(request, "kura/grades/grade_scheme.html", {"form": form, "course": course})
+    return render(
+        request,
+        "kura/grades/grade_scheme.html",
+        {"form": form, "course": course},
+        status=400 if request.method == "POST" else 200,
+    )
 
 
 @login_required
 def grade_entry_view(request, attempt_id):
-    """
-    Enters or edits draft grading scores and feedback for an assessment attempt.
+    """Enter or edit draft scores and feedback for an assessment attempt.
     Who can use it: Teaching Assistants and Course Instructors.
     Security: Creates draft grade and logs modification in GradeHistory audit ledger.
-"""
+    """
     # Admins and Registrars cannot access instructional content or grades.
     if not can_access_learning_records(request.user):
         raise PermissionDenied
@@ -5902,6 +7133,9 @@ def grade_entry_view(request, attempt_id):
         )
         return redirect("kura:course_grades", course_id=course.id)
 
+    if request.method == "POST":
+        log_invalid_form(request, form)
+
     question_reviews = build_question_reviews(attempt)
     attempt_files = AttemptFile.objects.filter(attempt=attempt).select_related("file")
     return render(
@@ -5914,16 +7148,16 @@ def grade_entry_view(request, attempt_id):
             "question_reviews": question_reviews,
             "attempt_files": attempt_files,
         },
+        status=400 if request.method == "POST" else 200,
     )
 
 
 @login_required
 def grade_finalize_view(request, grade_id):
-    """
-    Finalizes a draft grade in preparation for student release.
+    """Finalize a draft grade in preparation for student release.
     Who can use it: Instructors assigned to the course.
     Security: Checks the instructor role and course, locks the draft, and logs the change.
-"""
+    """
     # Admins and Registrars cannot access instructional content or grades.
     if not can_access_learning_records(request.user):
         raise PermissionDenied
@@ -5992,12 +7226,11 @@ def grade_finalize_view(request, grade_id):
 
 @login_required
 def grade_release_view(request, grade_id):
-    """
-    Releases a finalized grade to the student with step-up MFA verification.
+    """Release a finalized grade to the student with step-up MFA verification.
     Who can use it: Instructors assigned to the course with can_release_grades=True.
     Security: Checks permission; enforces step-up OTP token (or a recovery code, compared
     by keyed hash and used once); grade must be finalized.
-"""
+    """
     # Admins and Registrars cannot access instructional content or grades.
     if not can_access_learning_records(request.user):
         raise PermissionDenied
@@ -6020,16 +7253,8 @@ def grade_release_view(request, grade_id):
     if request.method == "POST" and form.is_valid():
         token = form.cleaned_data["otp_token"].strip()
 
-        # Step-up authentication: verify OTP token against user's TOTP or static device.
-        totp_device = TOTPDevice.objects.filter(user=request.user, confirmed=True).first()
-        is_verified = False
-        if totp_device and verify_totp_code(totp_device, request.user, token):
-            is_verified = True
-        else:
-            # Recovery codes are saved as keyed hashes, so compare the hash of the typed code.
-            static_device = StaticDevice.objects.filter(user=request.user, confirmed=True).first()
-            if static_device and static_device.verify_token(hash_recovery_code(token)):
-                is_verified = True
+        # Step-up authentication: verify OTP or recovery code across all confirmed devices (P14).
+        is_verified = verify_second_factor(request.user, token) is not None
 
         if not is_verified:
             log_security_event(
@@ -6039,10 +7264,18 @@ def grade_release_view(request, grade_id):
                 logging.WARNING,
             )
             messages.error(request, "Invalid MFA security token for grade release authorization.")
-            return render(request, "kura/grades/grade_release.html", {"form": form, "grade": grade})
+            return render(request, "kura/grades/grade_release.html", {"form": form, "grade": grade}, status=400)
 
-        old_status = grade.status
+        # Lock the grade row inside atomic() and re-verify FINALIZED before releasing (P2).
         with transaction.atomic():
+            grade = Grade.objects.select_for_update().select_related(
+                "assessment__section__module__course__department", "student"
+            ).get(id=grade.id)
+            if grade.status != GradeStatus.FINALIZED:
+                messages.error(request, "Only finalized grades can be released.")
+                return redirect("kura:course_grades", course_id=course.id)
+
+            old_status = grade.status
             grade.status = GradeStatus.RELEASED
             grade.released_by = request.user
             grade.released_at = timezone.now()
@@ -6058,7 +7291,8 @@ def grade_release_view(request, grade_id):
                 reason="Grade released to student with MFA verification.",
             )
 
-            # Tell the student a grade is ready. No score in the email: they log in to see it.
+            # Tell the student a grade is ready.
+            # No score in the email: they log in to see it.
             grades_link = settings.SITE_URL + reverse("kura:student_grades")
             queue_email(
                 f"grade-released:{grade.id}",
@@ -6081,16 +7315,23 @@ def grade_release_view(request, grade_id):
         )
         return redirect("kura:course_grades", course_id=course.id)
 
-    return render(request, "kura/grades/grade_release.html", {"form": form, "grade": grade})
+    if request.method == "POST":
+        log_invalid_form(request, form)
+
+    return render(
+        request,
+        "kura/grades/grade_release.html",
+        {"form": form, "grade": grade},
+        status=400 if request.method == "POST" else 200,
+    )
 
 
 @login_required
 def student_grades_view(request):
-    """
-    Displays released assessment grades for the logged-in student.
+    """Show released assessment grades for the logged-in student.
     Who can use it: Students.
     Security: Strictly filters by status=RELEASED and student=request.user (IDOR defense).
-"""
+    """
     # Admins and Registrars cannot access instructional content or grades.
     if not can_access_learning_records(request.user):
         raise PermissionDenied
@@ -6124,11 +7365,10 @@ def student_grades_view(request):
 
 @login_required
 def grade_appeal_create_view(request, grade_id):
-    """
-    Files a formal student appeal disputing an assessment score.
+    """File a formal student appeal disputing an assessment score.
     Who can use it: The evaluated student on a released grade.
     Security: Verifies grade.student == request.user and grade is RELEASED (prevents IDOR).
-"""
+    """
     # Admins and Registrars cannot access instructional content or grades.
     if not can_access_learning_records(request.user):
         raise PermissionDenied
@@ -6146,6 +7386,11 @@ def grade_appeal_create_view(request, grade_id):
     if grade.status != GradeStatus.RELEASED:
         raise PermissionDenied
 
+    # Refuse a second pending appeal for the same grade with Post/Redirect/Get.
+    if GradeAppeal.objects.filter(grade=grade, status=AppealStatus.PENDING).exists():
+        messages.warning(request, "A pending appeal already exists for this grade.")
+        return redirect("kura:student_grades")
+
     form = GradeAppealForm(request.POST or None)
 
     if request.method == "POST" and form.is_valid():
@@ -6160,16 +7405,24 @@ def grade_appeal_create_view(request, grade_id):
         messages.success(request, "Your grade appeal has been submitted for instructor review.")
         return redirect("kura:student_grades")
 
-    return render(request, "kura/grades/appeal_create.html", {"form": form, "grade": grade})
+    if request.method == "POST":
+        log_invalid_form(request, form)
+
+    return render(
+        request,
+        "kura/grades/appeal_create.html",
+        {"form": form, "grade": grade},
+        status=400 if request.method == "POST" else 200,
+    )
 
 
 @login_required
 def grade_appeal_review_view(request, appeal_id):
+    """Review a student grade appeal and record a formal verdict.
+    Who can use it: Course instructors (read and decide) and Department Heads (read-only).
+    Security: Enforces specification appeal authority (Instructors decide; Teaching
+    assistants denied; Department Heads may inspect read-only on GET but cannot decide on POST).
     """
-    Reviews a student grade appeal and writes a formal verdict.
-    Who can use it: Course instructors and Department Heads.
-    Security: Restricts access to assigned course staff; records reviewer notes and timestamp.
-"""
     # Admins and Registrars cannot access instructional content or grades.
     if not can_access_learning_records(request.user):
         raise PermissionDenied
@@ -6188,45 +7441,65 @@ def grade_appeal_review_view(request, appeal_id):
     if appeal.grade.student_id == request.user.id:
         raise PermissionDenied
 
-    if not (is_course_staff(request.user, course) or is_department_head(request.user, course.department)):
+    can_decide = is_course_instructor(request.user, course)
+    can_view = can_decide or is_department_head(request.user, course.department)
+    if not can_view:
         raise PermissionDenied
+    if request.method == "POST" and not can_decide:
+        raise PermissionDenied
+    # Already-decided appeals return 404 to deciders; department heads keep read-only GET (M1).
+    if appeal.status != AppealStatus.PENDING and (request.method == "POST" or can_decide):
+        raise Http404
 
     form = GradeAppealReviewForm(request.POST or None, initial={"status": appeal.status, "response": appeal.response})
 
     if request.method == "POST" and form.is_valid():
-        appeal.status = form.cleaned_data["status"]
-        appeal.response = form.cleaned_data["response"].strip()
-        appeal.reviewed_by = request.user
-        appeal.resolved_at = timezone.now()
-        appeal.save(update_fields=["status", "response", "reviewed_by", "resolved_at"])
-        # Record the decision status without logging the private response text.
-        log_security_event(request, "appeal.decided", {"appeal_id": appeal.id, "status": appeal.status})
+        with transaction.atomic():
+            # Lock the pending row inside atomic() so concurrent POSTs cannot re-decide it (M1).
+            appeal = get_object_or_404(
+                GradeAppeal.objects.select_for_update().select_related(
+                    "grade__assessment__section__module__course__department", "grade__student"
+                ),
+                id=appeal_id,
+                status=AppealStatus.PENDING,
+            )
+            appeal.status = form.cleaned_data["status"]
+            appeal.response = form.cleaned_data["response"].strip()
+            appeal.reviewed_by = request.user
+            appeal.resolved_at = timezone.now()
+            appeal.save(update_fields=["status", "response", "reviewed_by", "resolved_at"])
+            # Record the decision status without logging the private response text.
+            log_security_event(request, "appeal.decided", {"appeal_id": appeal.id, "status": appeal.status})
 
-        # Tell the student their appeal was decided (each decision once).
-        grades_link = settings.SITE_URL + reverse("kura:student_grades")
-        queue_email(
-            f"appeal-decided:{appeal.id}:{int(appeal.resolved_at.timestamp())}",
-            appeal.grade.student.email,
-            f"Grade appeal decided: {appeal.grade.assessment.title}",
-            f"Hello,\n\nYour grade appeal for {appeal.grade.assessment.title} has been reviewed "
-            f"(status: {appeal.get_status_display()}).\n\n"
-            f"Log in to Kura to read the response:\n{grades_link}\n\n"
-            "This is an automatic message from Kura. Please do not reply.",
-        )
+            # Tell the student their appeal was decided (each decision once).
+            grades_link = settings.SITE_URL + reverse("kura:student_grades")
+            queue_email(
+                f"appeal-decided:{appeal.id}:{int(appeal.resolved_at.timestamp())}",
+                appeal.grade.student.email,
+                f"Grade appeal decided: {appeal.grade.assessment.title}",
+                f"Hello,\n\nYour grade appeal for {appeal.grade.assessment.title} has been reviewed "
+                f"(status: {appeal.get_status_display()}).\n\n"
+                f"Log in to Kura to read the response:\n{grades_link}\n\n"
+                "This is an automatic message from Kura. Please do not reply.",
+            )
 
         messages.success(request, f"Appeal verdict recorded for {appeal.grade.student.email}.")
         return redirect("kura:course_grades", course_id=course.id)
 
-    return render(request, "kura/grades/appeal_review.html", {"form": form, "appeal": appeal})
+    return render(
+        request,
+        "kura/grades/appeal_review.html",
+        {"form": form, "appeal": appeal, "can_decide": can_decide},
+        status=400 if request.method == "POST" else 200,
+    )
 
 
 @login_required
 def grade_change_request_create_view(request, grade_id):
-    """
-    Submits a formal request to alter an already released grade.
+    """Submit a formal request to alter an already released grade.
     Who can use it: Course instructors.
     Security: Restricted to released grades; enforces one pending request per grade.
-"""
+    """
     # Admins and Registrars cannot access instructional content or grades.
     if not can_access_learning_records(request.user):
         raise PermissionDenied
@@ -6280,16 +7553,24 @@ def grade_change_request_create_view(request, grade_id):
         messages.success(request, "Grade change request submitted for Department Head approval.")
         return redirect("kura:course_grades", course_id=course.id)
 
-    return render(request, "kura/grades/change_request_create.html", {"form": form, "grade": grade})
+    if request.method == "POST":
+        log_invalid_form(request, form)
+
+    return render(
+        request,
+        "kura/grades/change_request_create.html",
+        {"form": form, "grade": grade},
+        status=400 if request.method == "POST" else 200,
+    )
 
 
 @login_required
 def grade_change_request_review_view(request, request_id):
-    """
-    Department Head decision on a post-release grade change request.
+    """Department Head decision on a post-release grade change request.
     Who can use it: Department Head of the course's department.
-    Security: Enforces no self-approval; on approval, updates grade and logs GradeHistory.
-"""
+    Security: Enforces no self-approval; a decision needs a fresh second factor
+    (ACL-05); on approval, updates grade and logs GradeHistory.
+    """
     # Admins and Registrars cannot access instructional content or grades.
     if not can_access_learning_records(request.user):
         raise PermissionDenied
@@ -6318,6 +7599,16 @@ def grade_change_request_review_view(request, request_id):
     if change_request.requested_by_id == request.user.id:
         raise PermissionDenied
 
+    # Only pending change requests can be reviewed or decided (M1).
+    if change_request.status != ChangeRequestStatus.PENDING:
+        raise Http404
+
+    # ACL-05: changing a released grade needs a fresh second factor, the same as releasing it, so a stolen session cookie alone cannot change it.
+    if request.method == "POST" and not has_fresh_second_factor(request):
+        return redirect_to_reauth(
+            request, reverse("kura:grade_change_request_review", kwargs={"request_id": change_request.id})
+        )
+
     form = GradeChangeRequestReviewForm(request.POST or None)
 
     if request.method == "POST" and form.is_valid():
@@ -6325,6 +7616,12 @@ def grade_change_request_review_view(request, request_id):
         review_note = form.cleaned_data["review_note"].strip()
 
         with transaction.atomic():
+            # Lock and require status=PENDING inside atomic() so a decided request cannot be re-decided (M1).
+            change_request = get_object_or_404(
+                GradeChangeRequest.objects.select_for_update().select_related("grade", "requested_by"),
+                id=request_id,
+                status=ChangeRequestStatus.PENDING,
+            )
             change_request.status = decision
             change_request.reviewed_by = request.user
             change_request.review_note = review_note
@@ -6339,7 +7636,7 @@ def grade_change_request_review_view(request, request_id):
             )
 
             if decision == ChangeRequestStatus.APPROVED:
-                grade = change_request.grade
+                grade = Grade.objects.select_for_update().get(id=change_request.grade_id)
                 old_score = grade.score
                 grade.score = change_request.proposed_score
                 grade.save(update_fields=["score"])
@@ -6357,19 +7654,67 @@ def grade_change_request_review_view(request, request_id):
                     change_request=change_request,
                 )
 
+                # Keep any existing CourseResult (including RELEASED) in sync with the approved grade change (M2).
+                course_result = CourseResult.objects.select_for_update().filter(
+                    course=course, student_id=grade.student_id
+                ).first()
+                if course_result is not None:
+                    new_final_score = calculate_student_course_score(course, grade.student)
+                    if new_final_score != course_result.final_score:
+                        course_result.final_score = new_final_score
+                        course_result.save(update_fields=["final_score"])
+                        log_security_event(
+                            request,
+                            "course.result.recalculated",
+                            {
+                                "course_id": course.id,
+                                "result_id": course_result.id,
+                                "change_request_id": change_request.id,
+                            },
+                        )
+
         messages.success(request, f"Grade change request {decision.lower()} successfully.")
         return redirect("kura:course_grades", course_id=course.id)
 
-    return render(request, "kura/grades/change_request_review.html", {"form": form, "change_request": change_request})
+    if request.method == "POST":
+        log_invalid_form(request, form)
+
+    return render(
+        request,
+        "kura/grades/change_request_review.html",
+        {"form": form, "change_request": change_request},
+        status=400 if request.method == "POST" else 200,
+    )
+
+
+def calculate_student_course_score(course, student):
+    """Compute a student's weighted percentage score from released grades in a course."""
+    schemes = CourseGradeScheme.objects.filter(course=course)
+    cumulative_score = Decimal("0.00")
+
+    for scheme in schemes:
+        comp_grades = Grade.objects.filter(
+            assessment__section__module__course=course,
+            assessment__component_type=scheme.component_type,
+            student=student,
+            status=GradeStatus.RELEASED,
+        ).select_related("assessment")
+
+        if comp_grades.exists():
+            # Calculate average percentage for this component.
+            total_pct = sum((g.score / g.assessment.max_score * 100) for g in comp_grades)
+            avg_pct = total_pct / comp_grades.count()
+            cumulative_score += avg_pct * (scheme.weight_percentage / 100)
+
+    return min(Decimal("100.00"), max(Decimal("0.00"), cumulative_score.quantize(Decimal("0.01"))))
 
 
 @login_required
 def course_result_calculate_view(request, course_id):
-    """
-    Calculates cumulative course results from released grades and grading schemes.
+    """Calculate cumulative course results from released grades and grading schemes.
     Who can use it: Course instructors and Department Heads.
     Security: Only aggregates released grades; enforces final_score 0 to 100 constraint.
-"""
+    """
     # Admins and Registrars cannot access instructional content or grades.
     if not can_access_learning_records(request.user):
         raise PermissionDenied
@@ -6384,12 +7729,12 @@ def course_result_calculate_view(request, course_id):
 
     course = get_object_or_404(Course.objects.select_related("department"), id=course_id)
 
-    if not (is_course_staff(request.user, course) or is_department_head(request.user, course.department)):
+    if not is_course_instructor(request.user, course):
         raise PermissionDenied
 
-    schemes = CourseGradeScheme.objects.filter(course=course)
     enrollments = Enrollment.objects.filter(course=course, status=EnrollmentStatus.ACTIVE).select_related("student")
 
+    calculated_count = 0
     with transaction.atomic():
         # Serialize result calculation and release for this course.
         Course.objects.select_for_update().get(id=course.id)
@@ -6398,27 +7743,7 @@ def course_result_calculate_view(request, course_id):
             # Released results are already on transcripts and must never be overwritten.
             if CourseResult.objects.filter(course=course, student=student, status=GradeStatus.RELEASED).exists():
                 continue
-            cumulative_score = Decimal("0.00")
-
-            for scheme in schemes:
-                comp_type = scheme.component_type
-                weight = scheme.weight_percentage
-
-                # Find all released grades for assessments of this component type.
-                comp_grades = Grade.objects.filter(
-                    assessment__section__module__course=course,
-                    assessment__component_type=comp_type,
-                    student=student,
-                    status=GradeStatus.RELEASED,
-                ).select_related("assessment")
-
-                if comp_grades.exists():
-                    # Calculate average percentage for this component.
-                    total_pct = sum((g.score / g.assessment.max_score * 100) for g in comp_grades)
-                    avg_pct = total_pct / comp_grades.count()
-                    cumulative_score += avg_pct * (weight / 100)
-
-            final_val = min(Decimal("100.00"), max(Decimal("0.00"), cumulative_score.quantize(Decimal("0.01"))))
+            final_val = calculate_student_course_score(course, student)
 
             CourseResult.objects.update_or_create(
                 course=course,
@@ -6428,19 +7753,24 @@ def course_result_calculate_view(request, course_id):
                     "status": GradeStatus.DRAFT,
                 },
             )
+            calculated_count += 1
 
+    log_security_event(
+        request,
+        "course.result.calculated",
+        {"course_id": course.id, "count": calculated_count},
+    )
     messages.success(request, "Course results calculated from released grades.")
     return redirect("kura:course_grades", course_id=course.id)
 
 
 @login_required
 def course_result_release_view(request, course_id):
-    """
-    Releases cumulative course results to students.
+    """Release cumulative course results to students.
     Who can use it: Instructors with can_release_grades=True.
     Security: Requires grade release authorization and a fresh second factor
     (ACL-05); marks results as released.
-"""
+    """
     # Admins and Registrars cannot access instructional content or grades.
     if not can_access_learning_records(request.user):
         raise PermissionDenied
@@ -6453,8 +7783,7 @@ def course_result_release_view(request, course_id):
     if not can_release_grades(request.user, course):
         raise PermissionDenied
 
-    # ACL-05: releasing a whole course's results needs a fresh second factor,
-    # the same as releasing a single grade.
+    # ACL-05: releasing a whole course's results needs a fresh second factor, the same as releasing a single grade.
     if not has_fresh_second_factor(request):
         return redirect_to_reauth(request, reverse("kura:course_grades", kwargs={"course_id": course.id}))
 
@@ -6462,23 +7791,27 @@ def course_result_release_view(request, course_id):
     with transaction.atomic():
         Course.objects.select_for_update().get(id=course.id)
         now = timezone.now()
-        CourseResult.objects.filter(course=course).exclude(status=GradeStatus.RELEASED).update(
+        released_count = CourseResult.objects.filter(course=course).exclude(status=GradeStatus.RELEASED).update(
             status=GradeStatus.RELEASED,
             finalized_by=request.user,
             finalized_at=now,
             released_at=now,
         )
+    log_security_event(
+        request,
+        "course.result.released",
+        {"course_id": course.id, "count": released_count},
+    )
     messages.success(request, "Course results released to transcripts.")
     return redirect("kura:course_grades", course_id=course.id)
 
 
 @login_required
 def student_transcript_view(request):
-    """
-    Displays the official academic transcript for the student.
+    """Show the official academic transcript for the student.
     Who can use it: Students.
     Security: Strictly filters CourseResult by student=request.user and status=RELEASED.
-"""
+    """
     # Admins and Registrars cannot access instructional content or grades.
     if not can_access_learning_records(request.user):
         raise PermissionDenied
@@ -6518,8 +7851,7 @@ def safe_csv_cell(value):
 
 @login_required
 def department_reports_view(request, department_id):
-    """
-    Institutional reporting dashboard for Department Heads, with CSV export.
+    """Institutional reporting dashboard for Department Heads, with CSV export.
     Who can use it: Department Heads for their own department.
     Security: Cross-department access strictly forbidden; CSV cells neutralize formula prefixes.
     """
@@ -6593,6 +7925,11 @@ def department_reports_view(request, department_id):
                     row["avg_score"] if row["avg_score"] is not None else "",
                 ]
             )
+        log_security_event(
+            request,
+            "report.exported",
+            {"department_id": department.id, "row_count": len(course_rows)},
+        )
         response = HttpResponse(buffer.getvalue(), content_type="text/csv; charset=utf-8")
         response["Content-Disposition"] = f'attachment; filename="{department.code.lower()}_report.csv"'
         response["X-Content-Type-Options"] = "nosniff"

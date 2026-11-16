@@ -1,5 +1,4 @@
 from django import forms
-from django.conf import settings
 from django.contrib.auth import authenticate
 from django.contrib.auth.hashers import check_password
 from django.contrib.auth.password_validation import validate_password
@@ -22,9 +21,11 @@ from .models import (
     PasswordHistory,
     Role,
     SectionType,
+    SecurityPolicy,
     SemesterType,
     SessionType,
     User,
+    get_security_policy,
     validate_cidr,
 )
 
@@ -33,12 +34,23 @@ def password_was_used_recently(user, raw_password):
     """Return True if raw_password matches the current password or recent history (AUTH-06)."""
     if user.check_password(raw_password):
         return True
-    history_limit = getattr(settings, "PASSWORD_HISTORY_COUNT", 5)
+    history_limit = get_security_policy()["password_history_count"]
     recent_hashes = PasswordHistory.objects.filter(user=user).order_by("-created_at", "-id")[:history_limit]
     for entry in recent_hashes:
         if check_password(raw_password, entry.password_hash):
             return True
     return False
+
+
+def validate_password_policy(raw_password, user=None):
+    """Validate raw_password against Django validators and the live SecurityPolicy min length."""
+    validate_password(raw_password, user)
+    min_length = get_security_policy()["min_password_length"]
+    if len(raw_password) < min_length:
+        raise ValidationError(
+            f"This password is too short. It must contain at least {min_length} characters.",
+            code="password_too_short",
+        )
 
 
 class AdminCourseFilterForm(forms.Form):
@@ -212,8 +224,7 @@ class PasswordChangeForm(forms.Form):
     )
 
     def __init__(self, user, *args, request=None, **kwargs):
-        """
-        Connects this password-change form to the account being updated.
+        """Connect this password-change form to the account being updated.
         The request is optional so direct form use still works; when present,
         django-axes can count a wrong current password.
         """
@@ -222,12 +233,8 @@ class PasswordChangeForm(forms.Form):
         super().__init__(*args, **kwargs)
 
     def clean_old_password(self):
-        """
-        Checks that the submitted current password matches this user's password.
-        """
-        # Verify the old password through authenticate() so django-axes records a
-        # wrong current password and locks the account after AXES_FAILURE_LIMIT
-        # attempts, instead of allowing unlimited guessing (AUTH-07).
+        """Check that the submitted current password matches this user's password."""
+        # Use authenticate() so django-axes counts wrong current passwords toward AXES_FAILURE_LIMIT (AUTH-07).
         old_password = self.cleaned_data.get("old_password")
         if self.request is not None:
             authenticated_user = authenticate(
@@ -241,9 +248,7 @@ class PasswordChangeForm(forms.Form):
         return old_password
 
     def clean(self):
-        """
-        Checks that both new-password entries match and meet configured password rules.
-        """
+        """Check that both new-password entries match and meet configured password rules."""
         cleaned_data = super().clean()
         new_password = cleaned_data.get("new_password")
         confirm_password = cleaned_data.get("confirm_password")
@@ -256,10 +261,10 @@ class PasswordChangeForm(forms.Form):
         if new_password and password_was_used_recently(self.user, new_password):
             self.add_error("new_password", "Choose a password you have not used recently.")
 
-        # Run configured Django password validators on the new password.
+        # Run configured Django password validators and live SecurityPolicy min length.
         if new_password:
             try:
-                validate_password(new_password, self.user)
+                validate_password_policy(new_password, self.user)
             except ValidationError as error:
                 self.add_error("new_password", error)
 
@@ -290,8 +295,7 @@ class PasswordResetConfirmForm(forms.Form):
     Form to set a new password after opening a valid reset link.
     """
 
-    # Second-factor code. The view requires it when the account has MFA, so a
-    # stolen inbox alone is not enough to take over the account (AUTH-03).
+    # MFA accounts also need this code, so access to the inbox alone cannot reset the password (AUTH-03).
     code = forms.CharField(
         label="Authenticator or recovery code",
         required=False,
@@ -329,16 +333,12 @@ class PasswordResetConfirmForm(forms.Form):
     )
 
     def __init__(self, user, *args, **kwargs):
-        """
-        Connects this password-reset form to the account receiving the new password.
-        """
+        """Connect this password-reset form to the account receiving the new password."""
         self.user = user
         super().__init__(*args, **kwargs)
 
     def clean(self):
-        """
-        Checks matching password entries and applies Django's configured validators.
-        """
+        """Check matching password entries and apply Django's configured validators."""
         cleaned_data = super().clean()
         new_password = cleaned_data.get("new_password")
         confirm_password = cleaned_data.get("confirm_password")
@@ -351,9 +351,9 @@ class PasswordResetConfirmForm(forms.Form):
         if new_password and password_was_used_recently(self.user, new_password):
             self.add_error("new_password", "Choose a password you have not used recently.")
 
-        # Run validators against password rules.
+        # Run validators against password rules and live SecurityPolicy min length.
         if new_password:
-            validate_password(new_password, self.user)
+            validate_password_policy(new_password, self.user)
 
         return cleaned_data
 
@@ -380,11 +380,57 @@ class MFAVerifyForm(forms.Form):
 
 
 class DepartmentForm(forms.ModelForm):
-    """Validate the department code and name."""
+    """Validate the department code, name, and optional Department Head (M11)."""
 
     class Meta:
         model = Department
-        fields = ["code", "name"]
+        fields = ["code", "name", "head_user"]
+        labels = {
+            "head_user": "Department Head (Optional)",
+        }
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # Only active Department Head accounts without Admin/Registrar roles may head a department.
+        self.fields["head_user"].required = False
+        self.fields["head_user"].empty_label = "No head assigned"
+        self.fields["head_user"].queryset = (
+            User.objects.filter(
+                is_active=True,
+                user_roles__role__name="Department head",
+            )
+            .exclude(user_roles__role__name__in=["Admin", "Registrar"])
+            .distinct()
+            .order_by("email")
+        )
+
+
+class DepartmentHeadAssignForm(forms.Form):
+    """Appoint or update the Department Head for an existing department (M11)."""
+
+    department = forms.ModelChoiceField(
+        queryset=Department.objects.order_by("name"),
+        widget=forms.Select(attrs={"class": "select select-bordered select-sm w-full"}),
+    )
+    head_user = forms.ModelChoiceField(
+        label="Department Head",
+        required=False,
+        empty_label="No head assigned",
+        queryset=User.objects.none(),
+        widget=forms.Select(attrs={"class": "select select-bordered select-sm w-full"}),
+    )
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["head_user"].queryset = (
+            User.objects.filter(
+                is_active=True,
+                user_roles__role__name="Department head",
+            )
+            .exclude(user_roles__role__name__in=["Admin", "Registrar"])
+            .distinct()
+            .order_by("email")
+        )
 
 
 class BuildingForm(forms.ModelForm):
@@ -470,9 +516,7 @@ class StaffCreateForm(forms.Form):
         return cleaned
 
     def clean_email(self):
-        """
-        Normalizes a new staff member's email and rejects duplicates.
-        """
+        """Normalize a new staff member's email and reject duplicates."""
         # Ensure email is unique across the system.
         email = self.cleaned_data.get("email", "").strip().lower()
         if User.objects.filter(email=email).exists():
@@ -535,9 +579,7 @@ class StudentCreateForm(forms.Form):
     )
 
     def clean_email(self):
-        """
-        Normalizes a new student's email and rejects duplicates.
-        """
+        """Normalize a new student's email and reject duplicates."""
         # Ensure student email is unique.
         email = self.cleaned_data.get("email", "").strip().lower()
         if User.objects.filter(email=email).exists():
@@ -614,17 +656,23 @@ class AdminCourseForm(forms.ModelForm):
         }
 
     def clean_code(self):
-        """
-        Normalizes a course code before it is saved.
-        """
+        """Normalize a course code before it is saved."""
         # Keep course codes consistent with the existing course-creation form.
         return self.cleaned_data["code"].strip().upper()
 
 
 class CourseCreateForm(forms.Form):
     """
-    Form for Department Heads to create a new course within their department.
+    Form for Department Heads to create a new course within one of their departments (P13).
     """
+
+    department = forms.ModelChoiceField(
+        label="Department",
+        queryset=Department.objects.none(),
+        required=False,
+        empty_label=None,
+        widget=forms.Select(attrs={"class": "select select-bordered w-full"}),
+    )
 
     code = forms.CharField(
         label="Course Code",
@@ -679,10 +727,29 @@ class CourseCreateForm(forms.Form):
         ),
     )
 
+    def __init__(self, *args, head_departments=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        if head_departments is not None:
+            self._head_departments = head_departments
+            self.fields["department"].queryset = head_departments
+            first_dept = head_departments.first()
+            if first_dept:
+                self.fields["department"].initial = first_dept
+            self.fields["department"].required = head_departments.count() > 1
+        else:
+            self._head_departments = Department.objects.none()
+
+    def clean_department(self):
+        """Ensure the selected department is headed by the requesting Department Head."""
+        dept = self.cleaned_data.get("department")
+        if dept is None and self._head_departments.count() == 1:
+            return self._head_departments.first()
+        if dept is None:
+            raise forms.ValidationError("Select a department for this course.")
+        return dept
+
     def clean_code(self):
-        """
-        Normalizes a new course code and checks that it is not already in use.
-        """
+        """Normalize a new course code and check that it is not already in use."""
         # Enforce unique course code.
         code = self.cleaned_data.get("code", "").strip().upper()
         if Course.objects.filter(code=code).exists():
@@ -695,7 +762,7 @@ class CourseStaffAssignForm(forms.Form):
     Form for Department Heads to assign lead or co-instructors to a departmental course.
     """
 
-    # Restrict both displayed choices and submitted IDs to active instructors.
+    # Restrict both displayed choices and submitted IDs to active instructors in the course department.
     user = forms.ModelChoiceField(
         label="Instructor",
         queryset=User.objects.filter(
@@ -721,21 +788,36 @@ class CourseStaffAssignForm(forms.Form):
         widget=forms.CheckboxInput(attrs={"class": "checkbox checkbox-primary"}),
     )
 
+    def __init__(self, *args, department=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        if department is not None:
+            self.fields["user"].queryset = self.fields["user"].queryset.filter(
+                staff_profile__department=department
+            )
+
 
 class TAAssignForm(forms.Form):
     """
     Form for Instructors to assign Teaching Assistants to their course.
     """
 
-    # Restrict both displayed choices and submitted IDs to active teaching assistants.
+    # Restrict both displayed choices and submitted IDs to active teaching assistants in the course department.
     user = forms.ModelChoiceField(
         label="Teaching Assistant",
         queryset=User.objects.filter(
+            staff_profile__isnull=False,
             is_active=True,
             user_roles__role__name="Teaching assistant",
         ).distinct(),
         widget=forms.Select(attrs={"class": "select select-bordered w-full"}),
     )
+
+    def __init__(self, *args, department=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        if department is not None:
+            self.fields["user"].queryset = self.fields["user"].queryset.filter(
+                staff_profile__department=department
+            )
 
 
 class ModuleForm(forms.Form):
@@ -856,17 +938,13 @@ class SectionItemForm(forms.Form):
     )
 
     def __init__(self, data=None, files=None, initial=None, existing_file=False):
-        """
-        Initializes the section-item form with its existing-attachment state.
-        """
+        """Initializes the section-item form with its existing-attachment state."""
         # An existing attachment also counts when editing a file-only item.
         super().__init__(data=data, files=files, initial=initial)
         self.existing_file = existing_file
 
     def clean(self):
-        """
-        Requires the section item to contain text, a new file, or an existing attachment.
-        """
+        """Requires the section item to contain text, a new file, or an existing attachment."""
         # Require something useful in the item, even though each field is optional.
         cleaned_data = super().clean()
         if not cleaned_data.get("content_body") and not cleaned_data.get("file") and not self.existing_file:
@@ -937,9 +1015,7 @@ class ScheduleForm(forms.Form):
     )
 
     def clean(self):
-        """
-        Checks that a scheduled class ends after it starts.
-        """
+        """Check that a scheduled class ends after it starts."""
         cleaned_data = super().clean()
         start_time = cleaned_data.get("start_time")
         end_time = cleaned_data.get("end_time")
@@ -1024,9 +1100,7 @@ class ManualAttendanceForm(forms.Form):
     )
 
     def clean_override_reason(self):
-        """
-        Ensures a manual attendance change includes a written reason.
-        """
+        """Ensure a manual attendance change includes a written reason."""
         # Override reason is mandatory for manual roll records.
         reason = self.cleaned_data.get("override_reason", "").strip()
         if not reason:
@@ -1152,9 +1226,7 @@ class AssessmentCreateForm(forms.Form):
     )
 
     def clean(self):
-        """
-        Checks that an assessment opens before its due date.
-        """
+        """Check that an assessment opens before its due date."""
         cleaned_data = super().clean()
         # The closing time must be later than the opening time.
         opens_at = cleaned_data.get("opens_at")
@@ -1188,9 +1260,7 @@ class AssessmentQuestionForm(forms.Form):
     )
 
     def __init__(self, *args, **kwargs):
-        """
-        Builds the repeated question fields and display rows for one question form.
-        """
+        """Build the repeated question fields and display rows for one question form."""
         # Each row is a normal Django field, so every submitted value is validated.
         super().__init__(*args, **kwargs)
         for number in range(1, 9):
@@ -1207,9 +1277,7 @@ class AssessmentQuestionForm(forms.Form):
             self.pair_rows.append((self[f"left_{number}"], self[f"right_{number}"]))
 
     def clean(self):
-        """
-        Checks that the submitted question has enough valid answers for its type.
-        """
+        """Check that the submitted question has enough valid answers for its type."""
         # Require enough choices and a real answer; reject incomplete matching pairs.
         cleaned_data = super().clean()
         if cleaned_data.get("type") == "multiple_choice":
@@ -1306,9 +1374,7 @@ class AssessmentAnswerForm(forms.Form):
     response_text = forms.CharField(required=False, max_length=100000, strip=False)
 
     def __init__(self, data, question):
-        """
-        Builds answer fields from the actual question shown to the student.
-        """
+        """Build answer fields from the actual question shown to the student."""
         # Add only the matching-pair fields and choices that the question really contains.
         super().__init__(data)
         self.max_words = question.get("max_words", 500)
@@ -1322,9 +1388,7 @@ class AssessmentAnswerForm(forms.Form):
             self.fields[f"match_{pair['pair_id']}"] = forms.ChoiceField(required=False, choices=choices)
 
     def clean_response_text(self):
-        """
-        Checks that a written answer stays within the question's word limit.
-        """
+        """Check that a written answer stays within the question's word limit."""
         # A student cannot submit more words than the question allows.
         text = self.cleaned_data["response_text"]
         if len(text.split()) > self.max_words:
@@ -1351,9 +1415,7 @@ class ScannedPaperStaffUploadForm(forms.Form):
     file = forms.FileField()
 
 
-# ==========================================
 # Grades, appeals & change requests forms
-# ==========================================
 
 
 class GradeEntryForm(forms.Form):
@@ -1489,17 +1551,24 @@ class GradeChangeRequestReviewForm(forms.Form):
     )
 
     review_note = forms.CharField(
-        label="Head of Department Review Note (Optional)",
-        required=False,
+        label="Head of Department Review Note",
+        required=True,
         max_length=5000,
         widget=forms.Textarea(
             attrs={
                 "class": "textarea textarea-bordered w-full",
                 "rows": 2,
-                "placeholder": "Comments on approval or grounds for rejection...",
+                "placeholder": "Required explanation for approval or rejection...",
             }
         ),
     )
+
+    def clean_review_note(self):
+        """Require a non-empty review note on every grade change decision (P13)."""
+        note = (self.cleaned_data.get("review_note") or "").strip()
+        if not note:
+            raise forms.ValidationError("A review note is required.")
+        return note
 
 
 class CourseGradeSchemeForm(forms.Form):
@@ -1510,9 +1579,7 @@ class CourseGradeSchemeForm(forms.Form):
     """
 
     def __init__(self, *args, **kwargs):
-        """
-        Adds one percentage field per grade component, named weight_<component>.
-        """
+        """Add one percentage field per grade component, named weight_<component>."""
         super().__init__(*args, **kwargs)
         for component, label in GradeComponentType.choices:
             self.fields[f"weight_{component}"] = forms.DecimalField(
@@ -1526,9 +1593,7 @@ class CourseGradeSchemeForm(forms.Form):
             )
 
     def clean(self):
-        """
-        Treats an empty field as 0 and checks that the weights total exactly 100.
-        """
+        """Treat an empty field as 0 and check that the weights total exactly 100."""
         cleaned_data = super().clean()
         total = 0
         for component, _ in GradeComponentType.choices:
@@ -1593,9 +1658,7 @@ class CourseGradesFilterForm(forms.Form):
             self.fields["assessment"].queryset = assessments
 
 
-# ==========================================
 # Pure-Python JSONB Schema Validators
-# ==========================================
 
 
 def _is_number(value):
@@ -1603,7 +1666,7 @@ def _is_number(value):
 
 
 def validate_assessment_settings_json(doc):
-    """Validates Assessments.settings_json against the specification schema."""
+    """Validate Assessments.settings_json against the specification schema."""
     if not isinstance(doc, dict):
         raise ValidationError("Assessment settings must be a JSON object.")
     allowed_keys = {"shuffle_questions", "shuffle_options", "allow_backtracking", "autosave_interval_seconds"}
@@ -1621,13 +1684,18 @@ def validate_assessment_settings_json(doc):
 
 
 def validate_assessment_questions_json(questions):
-    """Validates Assessments.questions_json against the specification schema (no answer keys)."""
+    """Validate Assessments.questions_json against the specification schema (no answer keys)."""
     if not isinstance(questions, list):
         raise ValidationError("Assessment questions must be a JSON array.")
     seen_ids = set()
+    forbidden_answer_fields = ("correct_option_ids", "correct_pairs", "tutor_rubric", "answer_key", "answer_key_json")
     for item in questions:
         if not isinstance(item, dict):
             raise ValidationError("Each question must be a JSON object.")
+        # Reject every answer-key or rubric field regardless of question type (P6).
+        for forbidden in forbidden_answer_fields:
+            if forbidden in item:
+                raise ValidationError("Question definitions must not contain answer keys or grading rubrics.")
         q_id = item.get("question_id")
         q_type = item.get("type")
         prompt = item.get("prompt")
@@ -1646,8 +1714,8 @@ def validate_assessment_questions_json(questions):
             for opt in options:
                 if not isinstance(opt, dict) or not isinstance(opt.get("option_id"), str) or not isinstance(opt.get("text"), str):
                     raise ValidationError("Each option must contain string option_id and text.")
-            if "correct_option_ids" in item:
-                raise ValidationError("Question definitions must not contain answer keys.")
+                if "is_correct" in opt or "correct" in opt:
+                    raise ValidationError("Question options must not contain answer keys.")
         elif q_type == "matching":
             pairs = item.get("left_prompts")
             matches = item.get("available_matches")
@@ -1656,21 +1724,17 @@ def validate_assessment_questions_json(questions):
             for pair in pairs:
                 if not isinstance(pair, dict) or not isinstance(pair.get("pair_id"), str) or not isinstance(pair.get("text"), str):
                     raise ValidationError("Each matching prompt must contain string pair_id and text.")
-            if "correct_pairs" in item:
-                raise ValidationError("Question definitions must not contain answer keys.")
         elif q_type in ("long_text", "essay"):
             max_words = item.get("max_words")
             if max_words is not None and (isinstance(max_words, bool) or not isinstance(max_words, int) or max_words < 1):
                 raise ValidationError("Long-text question max_words must be a positive integer.")
-            if "tutor_rubric" in item:
-                raise ValidationError("Question definitions must not contain grading rubrics.")
         else:
             raise ValidationError(f"Unsupported question type: {q_type}.")
     return questions
 
 
 def validate_answer_key_json(answer_key_dict):
-    """Validates ExamAnswerKey.answer_key_json before encryption/storage."""
+    """Validate ExamAnswerKey.answer_key_json before encryption/storage."""
     if not isinstance(answer_key_dict, dict):
         raise ValidationError("Answer key must be a JSON object.")
     for q_id, entry in answer_key_dict.items():
@@ -1698,7 +1762,7 @@ def validate_answer_key_json(answer_key_dict):
 
 
 def validate_attempt_answers_json(answers):
-    """Validates AssessmentAttempt.answers_json against the specification schema."""
+    """Validate AssessmentAttempt.answers_json against the specification schema."""
     if not isinstance(answers, list):
         raise ValidationError("Attempt answers must be a JSON array.")
     for item in answers:
@@ -1728,7 +1792,7 @@ def validate_attempt_answers_json(answers):
 
 
 def validate_summary_score_json(summary):
-    """Validates AssessmentAttempt.summary_score_json before saving."""
+    """Validate AssessmentAttempt.summary_score_json before saving."""
     if summary is None:
         return None
     if not isinstance(summary, dict):
@@ -1740,3 +1804,55 @@ def validate_summary_score_json(summary):
     if not isinstance(summary.get("is_fully_graded"), bool):
         raise ValidationError("Summary score 'is_fully_graded' must be a boolean.")
     return summary
+
+
+class SecurityPolicyForm(forms.ModelForm):
+    """Validate editable security policy bounds for Administrators (O6)."""
+
+    class Meta:
+        model = SecurityPolicy
+        fields = [
+            "min_password_length",
+            "password_history_count",
+            "axes_failure_limit",
+            "axes_cooloff_hours",
+            "session_idle_minutes",
+            "session_absolute_hours",
+        ]
+        labels = {
+            "min_password_length": "Minimum password length (12 to 128 characters)",
+            "password_history_count": "Password reuse history count (1 to 24)",
+            "axes_failure_limit": "Failed login attempts before lockout (3 to 20)",
+            "axes_cooloff_hours": "Lockout duration in hours (1 to 24)",
+            "session_idle_minutes": "Session idle timeout in minutes (5 to 240)",
+            "session_absolute_hours": "Session absolute limit in hours (1 to 72)",
+        }
+        widgets = {
+            "min_password_length": forms.NumberInput(attrs={"class": "input input-bordered w-full", "min": 12, "max": 128}),
+            "password_history_count": forms.NumberInput(attrs={"class": "input input-bordered w-full", "min": 1, "max": 24}),
+            "axes_failure_limit": forms.NumberInput(attrs={"class": "input input-bordered w-full", "min": 3, "max": 20}),
+            "axes_cooloff_hours": forms.NumberInput(attrs={"class": "input input-bordered w-full", "min": 1, "max": 24}),
+            "session_idle_minutes": forms.NumberInput(attrs={"class": "input input-bordered w-full", "min": 5, "max": 240}),
+            "session_absolute_hours": forms.NumberInput(attrs={"class": "input input-bordered w-full", "min": 1, "max": 72}),
+        }
+
+    def clean(self):
+        cleaned_data = super().clean()
+        idle_minutes = cleaned_data.get("session_idle_minutes")
+        absolute_hours = cleaned_data.get("session_absolute_hours")
+        if idle_minutes is not None and absolute_hours is not None:
+            if idle_minutes > absolute_hours * 60:
+                self.add_error(
+                    "session_idle_minutes",
+                    "Idle timeout cannot exceed the absolute session limit.",
+                )
+        return cleaned_data
+
+
+class PrivacyErasureForm(forms.Form):
+    """Require explicit confirmation before requesting GDPR account erasure (O3)."""
+
+    confirm = forms.BooleanField(
+        required=True,
+        label="I understand that non-exempt personal metadata will be cleared while academic and audit records remain retained as required by law.",
+    )

@@ -1,14 +1,9 @@
 #!/usr/bin/env bash
-# ==============================================================================
 # Kura LMS - Disaster Recovery & Point-In-Time Recovery (PITR) Script
-#
-# Restores PostgreSQL to a specific timestamp in the past by decrypting the
-# base backup and replaying Write-Ahead Logs (WAL) up to the exact target time.
-#
+# Restores PostgreSQL to a specific timestamp in the past by decrypting the base backup and replaying Write-Ahead Logs (WAL) up to the exact target time.
 # Usage:
 #   ./restore.sh "2026-11-01 12:00:00"
 #   ./restore.sh latest
-# ==============================================================================
 
 set -euo pipefail
 
@@ -32,6 +27,13 @@ if [ ! -f "${KEY_FILE}" ]; then
     exit 1
 fi
 
+PGBACKREST_REPO1_CIPHER_PASS="$(tr -d '\r\n' < "${KEY_FILE}")"
+if [ -z "${PGBACKREST_REPO1_CIPHER_PASS}" ]; then
+    echo "[-] ERROR: Backup encryption key at ${KEY_FILE} is empty!" >&2
+    exit 1
+fi
+export PGBACKREST_REPO1_CIPHER_PASS
+
 # 2. Check if pgbackrest is installed
 if ! command -v pgbackrest &> /dev/null; then
     echo "[!] pgbackrest binary not found in current host PATH."
@@ -41,7 +43,7 @@ if ! command -v pgbackrest &> /dev/null; then
     else
         echo "    docker compose exec db pgbackrest --stanza=${STANZA} --type=time --target=\"${TARGET_TIME}\" --target-action=promote restore"
     fi
-    exit 0
+    exit 1
 fi
 
 # 3. Perform restoration
@@ -60,4 +62,3 @@ fi
 
 echo "[+] Restore completed successfully."
 echo "[+] Start PostgreSQL to begin WAL replay and cluster promotion."
-
