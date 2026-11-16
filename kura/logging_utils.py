@@ -2,8 +2,8 @@
 
 Every security event in Kura is written to the "kura.security" logger so the
 lines have the same fields and escaping. These helpers live outside views.py
-because kura.views imports kura.files and kura.vault, so those modules cannot
-import the helpers from views without a circular import (LOG-04).
+so views, management commands, and the database backend can share them without
+circular imports (LOG-04).
 """
 
 import ipaddress
@@ -53,8 +53,7 @@ def hash_login_identifier(email):
 
 
 def get_client_ip(request):
-    """
-    Returns the IP address of the real visitor.
+    """Return the IP address of the real visitor.
     Used by: session records, rate limits, attendance, assessment lab checks,
     the rate-limit middleware, and django-axes (AXES_CLIENT_IP_CALLABLE).
     Security: the X-Real-IP header is only trusted when TRUST_PROXY_IP_HEADER is

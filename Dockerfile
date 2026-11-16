@@ -1,5 +1,4 @@
-# Multi-stage Dockerfile for Kura Secure Learning Management System
-# Pinned base image by SHA-256 digest for supply chain integrity
+# Build Kura in stages with a SHA-256-pinned base image.
 
 # Stage 1: Build dependencies and compile wheels
 FROM python:3.14-slim@sha256:930e1abba7c4e8f96ed93e8012c35d174d7732752731bbd5e8e757d7ec6f3966 AS builder
@@ -10,7 +9,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /build
 
-# Install compiler and headers needed for compiling packages (psycopg2, argon2)
+# Install compiler and headers needed for compiling packages (argon2)
 RUN apt-get update && \
     apt-get install -y --no-install-recommends gcc libpq-dev python3-dev && \
     rm -rf /var/lib/apt/lists/*
@@ -26,7 +25,7 @@ FROM python:3.14-slim@sha256:930e1abba7c4e8f96ed93e8012c35d174d7732752731bbd5e8e
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
-# Install only shared runtime libraries needed by psycopg2 and python-magic
+# Install only shared runtime libraries needed by PostgreSQL clients and python-magic
 RUN apt-get update && \
     apt-get install -y --no-install-recommends libpq5 libmagic1 && \
     rm -rf /var/lib/apt/lists/*
@@ -42,6 +41,9 @@ WORKDIR /app
 
 # Copy application source code with ownership set to non-root user
 COPY --chown=kura:kura . /app
+
+# Give kura ownership of staticfiles so collectstatic can write to a new volume.
+RUN mkdir -p /app/staticfiles && chown kura:kura /app/staticfiles
 
 # Switch to unprivileged user
 USER kura
