@@ -111,8 +111,7 @@ class SessionValidationMiddleware:
 
 
 def add_no_store_headers(response):
-    """
-    Marks an authenticated response as sensitive so browsers and proxies do not cache it.
+    """Mark an authenticated response as sensitive so browsers and proxies do not cache it.
     Used for every response path in SecurityEnforcementMiddleware, including redirects.
     """
     response["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
@@ -145,8 +144,8 @@ class SecurityEnforcementMiddleware:
         if path == reverse("kura:logout"):
             return add_no_store_headers(self.get_response(request))
 
-        # Force password change on first login. The redirect and the allowed page
-        # both carry no-store, so a sensitive onboarding page is never cached.
+        # Force password change on first login.
+        # The redirect and the allowed page both carry no-store, so a sensitive onboarding page is never cached.
         password_change_url = reverse("kura:password_change")
         if request.user.must_change_password:
             if path != password_change_url:
@@ -168,37 +167,57 @@ class SecurityEnforcementMiddleware:
 
 class RateLimitMiddleware:
     """
-    Applies sliding-window rate limits on file uploads (20/min) and autosave calls (120/min)
-    to protect server capacity against bursts.
+    Applies sliding-window rate limits on file uploads (20/min), autosave calls (120/min)
+    and text searches (60/min) to protect server capacity against bursts.
     """
 
     UPLOAD_URL_NAMES = {
         "assessment_attempt_file_upload",
         "assessment_file_upload",
         "scanned_paper_staff_upload",
+        # Course material items can carry a file attachment on create and edit.
+        "item_create",
+        "item_edit",
     }
     AUTOSAVE_URL_NAMES = {"assessment_autosave"}
+    # List pages with a free-text "q" filter.
+    # Enrollment search has its own limit in views.py.
+    SEARCH_URL_NAMES = {
+        "admin_sessions",
+        "admin_users",
+        "staff_list",
+        "student_list",
+        "attendance_history",
+        "course_grades",
+    }
 
     def __init__(self, get_response):
         self.get_response = get_response
 
     def __call__(self, request):
-        # Match resolved URL names on POST requests only so substring URLs or GETs are not miscounted (P7).
+        # Match resolved URL names so substring URLs are not miscounted (P7).
         limit = None
         bucket = None
         window = 60
-        if request.method == "POST":
+        # Uploads and autosaves are POST.
+        # Searches are GET and only count when a search term is sent, so plain page loads and pagination stay free.
+        # Counting only touches the rate-limit cache.
+        has_search_term = request.method == "GET" and request.GET.get("q", "").strip() != ""
+        if request.method == "POST" or has_search_term:
             try:
                 match = resolve(request.path_info)
             except Resolver404:
                 match = None
-            if match is not None:
+            if match is not None and request.method == "POST":
                 if match.url_name in self.UPLOAD_URL_NAMES:
                     limit = 20
                     bucket = "upload"
                 elif match.url_name in self.AUTOSAVE_URL_NAMES:
                     limit = 120
                     bucket = "autosave"
+            elif match is not None and match.url_name in self.SEARCH_URL_NAMES:
+                limit = 60
+                bucket = "search"
 
         if limit and bucket:
             from django.core.cache import caches
@@ -238,7 +257,8 @@ class RowLevelSecurityMiddleware:
 
             try:
                 with connection.cursor() as cursor:
-                    cursor.execute("SET kura.current_user_id = %s;", [str(request.user.id)])
+                    # Use set_config(..., false) for session-wide SET with psycopg 3 bound parameters.
+                    cursor.execute("SELECT set_config('kura.current_user_id', %s, false);", [str(request.user.id)])
             except Exception as error:
                 # Fail closed: database policies treat a missing user id as unrestricted.
                 log_security_event(
