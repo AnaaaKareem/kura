@@ -41,6 +41,7 @@ from unittest.mock import MagicMock, call, patch
 from .forms import PasswordChangeForm
 from .base import get_vault_client
 from .views import (
+    calculate_student_course_score,
     check_signature_age,
     create_download_response,
     scan_file_for_malware,
@@ -3562,7 +3563,8 @@ class AssessmentEditLockTests(TransactionTestCase):
         self.assertEqual(responses[0].status_code, 302)
         result.refresh_from_db()
         self.assertEqual(result.status, GradeStatus.RELEASED)
-        self.assertEqual(result.final_score, Decimal("75.00"))
+        # Release recalculates the draft, so the stored 75.00 is replaced by the real score.
+        self.assertEqual(result.final_score, calculate_student_course_score(course, student))
 
     def test_edit_waiting_for_first_attempt_cannot_change_questions(self):
         # Keep the assessment row locked while an edit request reaches the same lock.
@@ -5125,6 +5127,24 @@ class CourseResultsAndTranscriptsTests(TestCase):
         self.assertContains(transcript_resp, "PHYS201")
         self.assertContains(transcript_resp, "86.00%")
 
+    def test_release_recalculates_results_with_grades_released_after_calculation(self):
+        # A grade released between calculation and release must reach the transcript.
+        login_with_session(self.client, self.instructor)
+        confirm_second_factor(self.client)
+        self.client.post(reverse("kura:course_result_calculate", kwargs={"course_id": self.course.id}))
+        self.assertEqual(CourseResult.objects.get(course=self.course, student=self.student).final_score, Decimal("86.00"))
+
+        # Change the exam score after the results were calculated.
+        exam = Assessment.objects.get(title="Final Exam")
+        Grade.objects.filter(assessment=exam, student=self.student).update(score=Decimal("50.00"))
+        expected = calculate_student_course_score(self.course, self.student)
+        self.assertNotEqual(expected, Decimal("86.00"))
+
+        self.client.post(reverse("kura:course_result_release", kwargs={"course_id": self.course.id}))
+        result = CourseResult.objects.get(course=self.course, student=self.student)
+        self.assertEqual(result.status, GradeStatus.RELEASED)
+        self.assertEqual(result.final_score, expected)
+
 
 class DepartmentReportsTests(TestCase):
     """
@@ -6237,6 +6257,15 @@ class IncidentResponseRunbookTests(TestCase):
         content = self.runbook_path.read_text(encoding="utf-8")
         self.assertIn("NIST SP 800-61", content)
         self.assertIn("Law No. 175 of 2018", content)
+
+    def test_runbook_uses_current_login_events_and_explains_evidence_limits(self):
+        # The old login model was removed; checksums alone do not establish provenance.
+        content = self.runbook_path.read_text(encoding="utf-8")
+        self.assertNotIn("from kura.models import LoginAttempt", content)
+        self.assertIn("event=\"auth.login.failed\"", content)
+        self.assertIn("login_identifier_hash", content)
+        self.assertIn("checksums alone do not establish who", content)
+        self.assertIn("sha256sum loki_logs.json pgaudit_trail.log", content)
 
 
 class SemesterValueMigrationTests(TestCase):
@@ -7695,18 +7724,37 @@ class EmailNotificationTests(TestCase):
         self.assertEqual(email.status, OutgoingEmailStatus.SENT)
         self.assertEqual(email.body, "")
 
-    def test_failed_sends_are_retried_then_given_up_after_five(self):
+    def test_short_outage_does_not_lose_the_email(self):
         import smtplib
 
-        queue_email("test-send:2", self.student.email, "Subject", "Body")
+        queue_email("test-send:3", self.student.email, "Subject", "Body")
+        # Six one-minute cron runs while the relay is down.
         with patch("kura.management.commands.send_queued_emails.EmailMessage.send", side_effect=smtplib.SMTPException):
-            for _ in range(4):
+            for _ in range(6):
                 call_command("send_queued_emails", stdout=StringIO())
-            email = OutgoingEmail.objects.get(event_key="test-send:2")
-            self.assertEqual((email.status, email.attempts), (OutgoingEmailStatus.PENDING, 4))
+        email = OutgoingEmail.objects.get(event_key="test-send:3")
+        self.assertEqual((email.status, email.body), (OutgoingEmailStatus.PENDING, "Body"))
+        # Relay is back and the next retry is due, so the email goes out.
+        OutgoingEmail.objects.filter(id=email.id).update(created_at=timezone.now() - timezone.timedelta(days=1))
+        with patch("kura.management.commands.send_queued_emails.EmailMessage.send"):
             call_command("send_queued_emails", stdout=StringIO())
         email.refresh_from_db()
-        self.assertEqual((email.status, email.attempts, email.body), (OutgoingEmailStatus.FAILED, 5, ""))
+        self.assertEqual((email.status, email.body), (OutgoingEmailStatus.SENT, ""))
+
+    def test_failed_sends_are_given_up_after_max_attempts(self):
+        import smtplib
+
+        from kura.management.commands.send_queued_emails import MAX_ATTEMPTS
+
+        queue_email("test-send:2", self.student.email, "Subject", "Body")
+        # Started one attempt short of the limit, with the retry due.
+        OutgoingEmail.objects.filter(event_key="test-send:2").update(
+            attempts=MAX_ATTEMPTS - 1, created_at=timezone.now() - timezone.timedelta(days=2)
+        )
+        with patch("kura.management.commands.send_queued_emails.EmailMessage.send", side_effect=smtplib.SMTPException):
+            call_command("send_queued_emails", stdout=StringIO())
+        email = OutgoingEmail.objects.get(event_key="test-send:2")
+        self.assertEqual((email.status, email.attempts, email.body), (OutgoingEmailStatus.FAILED, MAX_ATTEMPTS, ""))
         self.assertEqual(email.last_error, "SMTPException")
 
     @override_settings(EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend")
@@ -9520,6 +9568,17 @@ class GradeFeedbackTests(TestCase):
         self.data["grade"].refresh_from_db()
         self.assertEqual(self.data["grade"].feedback, self.feedback)
         self.assertNotIn("worked example", "\n".join(logs.output))
+
+    def test_staff_cannot_grade_in_progress_online_attempt(self):
+        # Marking an attempt before it is submitted would be overwritten at submit.
+        attempt = self.data["attempt"]
+        attempt.status = AttemptStatus.IN_PROGRESS
+        attempt.save()
+        Grade.objects.filter(attempt=attempt).delete()
+        login_with_session(self.client, self.data["instructor"])
+        response = self.client.post(self.entry_url, {"score": "72", "feedback": self.feedback})
+        self.assertEqual(response.status_code, 403)
+        self.assertFalse(Grade.objects.filter(attempt=attempt).exists())
 
     def test_entry_page_shows_saved_feedback(self):
         self.data["grade"].feedback = self.feedback
@@ -12271,9 +12330,42 @@ class AuditGroup7InfraAndConfigTests(TestCase):
         self.assertIn("limit_conn conn_limit 30;", nginx_site)
         self.assertIn("- alert: AuditDiscrepancy", loki_rules)
         self.assertIn('receiver: telegram-alerts', alertmanager)
-        self.assertIn('receiver: breach-alerts', alertmanager)
-        self.assertIn('receiver: email-alerts', alertmanager)
+        self.assertIn('receiver: breach-telegram-alerts', alertmanager)
+        self.assertIn('[BREACH TRIAGE - 72H CLOCK]', alertmanager)
+        self.assertNotIn('email_configs:', alertmanager)
         self.assertNotIn("127.0.0.1:9999", alertmanager)
+
+    def test_application_relay_uses_gmail_with_verified_tls(self):
+        """Application mail uses the selected provider without disabling TLS checks."""
+        postfix = (Path(settings.BASE_DIR) / "docker" / "postfix" / "main.cf").read_text(encoding="utf-8")
+        self.assertIn("relayhost = [smtp.gmail.com]:587", postfix)
+        self.assertIn("smtp_tls_security_level = secure", postfix)
+        self.assertIn("smtp_sasl_password_maps = texthash:/run/secrets/smtp_relay_credentials", postfix)
+
+    def test_log_and_backup_secret_guides_match_their_configuration(self):
+        # The guides must describe the actual log source and passphrase loading path.
+        loki = (Path(settings.BASE_DIR) / "docker" / "loki" / "README.md").read_text(encoding="utf-8")
+        secrets = (Path(settings.BASE_DIR) / "secrets" / "README.md").read_text(encoding="utf-8")
+        alloy = (Path(settings.BASE_DIR) / "docker" / "alloy" / "config.alloy").read_text(encoding="utf-8")
+        rules = (
+            Path(settings.BASE_DIR) / "docker" / "loki" / "rules" / "fake" / "kura-alerts.yml"
+        ).read_text(encoding="utf-8")
+        wrapper = (
+            Path(settings.BASE_DIR) / "docker" / "postgres" / "pgbackrest-wrapper.sh"
+        ).read_text(encoding="utf-8")
+        self.assertIn("Docker API proxy", loki)
+        self.assertIn('loki.source.docker "containers"', alloy)
+        self.assertIn("`BruteForceLogin`", loki)
+        for alert in (
+            "BruteForceLogin", "SingleIpBruteForce", "MfaFailuresSpike", "AdminRoleChanged",
+            "MalwareUploaded", "DbAuthFailures", "FileDecryptFailed", "AuditDiscrepancy",
+        ):
+            self.assertIn(f"- alert: {alert}", rules)
+        self.assertNotIn("tails only Nginx", loki)
+        self.assertIn("PGBACKREST_REPO1_CIPHER_PASS", secrets)
+        self.assertIn("PGBACKREST_REPO1_CIPHER_PASS", wrapper)
+        self.assertIn("does not support `file:` passphrase indirection", secrets)
+        self.assertNotIn("repo1-cipher-pass=file:", secrets)
 
     def test_offsite_backup_repo2_and_container_hardening_and_nftables_lan_scope(self):
         pgbackrest_conf = (Path(settings.BASE_DIR) / "docker" / "postgres" / "pgbackrest.conf").read_text(
@@ -12528,14 +12620,14 @@ class AuditGroup8FinalFixesTests(TestCase):
         grade.refresh_from_db()
         self.assertEqual(grade.status, GradeStatus.RELEASED)
 
-        # M4, M10, M12 artifacts exist and Alertmanager includes breach-alerts route.
+        # M4, M10, M12 artifacts exist and Alertmanager includes the breach Telegram route.
         ir_text = (Path(settings.BASE_DIR) / "docs" / "INCIDENT_RESPONSE.md").read_text(encoding="utf-8")
         guidance_text = (Path(settings.BASE_DIR) / "docs" / "DEPLOYMENT.md").read_text(encoding="utf-8")
         am_text = (Path(settings.BASE_DIR) / "docker" / "alertmanager" / "alertmanager.yml").read_text(encoding="utf-8")
         self.assertIn("72-Hour Regulatory Breach Notification", ir_text)
         self.assertIn("Asset Classification Register", guidance_text)
         self.assertIn("FERPA", guidance_text)
-        self.assertIn("breach-alerts", am_text)
+        self.assertIn("breach-telegram-alerts", am_text)
         notice_resp = self.client.get(reverse("kura:privacy_notice"))
         self.assertContains(notice_resp, "FERPA")
 
@@ -12814,3 +12906,69 @@ class StackTestFindingsTests(TestCase):
         waf_block = self.compose_text.split("\n  waf:\n")[1].split("\n  clamav:\n")[0]
         self.assertIn("mem_limit: 768m", waf_block)
         self.assertIn("memory: 768M", waf_block)
+
+    def test_restore_drill_uses_key_wrapper_during_wal_recovery(self):
+        # PostgreSQL must use the wrapper too, not just the initial backup extraction.
+        body = self.kura_sh_text.split("cmd_restore_drill() {")[1].split("\n}\n")[0]
+        self.assertIn("restore_command=/usr/local/bin/pgbackrest --repo=1", body)
+        self.assertIn("-c logging_collector=off", body)
+        self.assertNotIn('|| echo "?"', body)
+
+    def test_restore_drill_reports_recovery_and_query_failures(self):
+        # Exercise the real shell function with a fake Docker function: no containers or data are touched.
+        body = self.kura_sh_text.split("cmd_restore_drill() {")[1].split("\n}\n")[0]
+        fake_commands = r'''
+need_root() { :; }
+planned() { return 1; }
+say() { echo "$*"; }
+die() { echo "$*" >&2; exit 1; }
+sleep() { :; }
+docker() {
+    case "$*" in
+        "container inspect "*)
+            [ "$SCENARIO" = duplicate ] && return 0
+            return 1 ;;
+        "compose config --images db") echo synthetic-image ;;
+        *"pg_is_in_recovery"*)
+            case "$SCENARIO" in crash|timeout) return 1 ;; esac
+            echo f ;;
+        "inspect --format "*)
+            if [ "$SCENARIO" = crash ]; then echo false; else echo true; fi ;;
+        *"SELECT count"*)
+            if [ "$1" = exec ]; then
+                [ "$SCENARIO" = query_failure ] && return 1
+                [ "$SCENARIO" = mismatch ] && { echo 2; return 0; }
+            fi
+            echo 1 ;;
+        *) return 0 ;;
+    esac
+}
+'''
+        for scenario in ("success", "crash", "timeout", "query_failure", "mismatch", "duplicate"):
+            with self.subTest(scenario=scenario):
+                script = "set -eu\nSCENARIO=" + scenario + "\n" + fake_commands
+                script += "\ncmd_restore_drill() {" + body + "\n}\ncmd_restore_drill latest\n"
+                result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=10)
+                if scenario == "success":
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("PASS: restored database", result.stdout)
+                else:
+                    self.assertNotEqual(result.returncode, 0, scenario)
+                    self.assertNotIn("PASS:", result.stdout)
+
+    def test_crowdsec_bouncer_key_comes_from_secret_file(self):
+        # BOUNCER_KEY_* is read literally by the image, so a file path there became the key itself.
+        crowdsec_block = self.compose_text.split("\n  crowdsec:\n")[1].split("\n  loki:\n")[0]
+        self.assertNotRegex(crowdsec_block, r"(?m)^\s+BOUNCER_KEY_\w+:")
+        self.assertIn("source: crowdsec_bouncer_key", crowdsec_block)
+        self.assertIn("target: bouncer_key_firewall", crowdsec_block)
+
+    def test_nginx_sends_one_hsts_header_and_a_fallback_csp(self):
+        nginx_site = (Path(settings.BASE_DIR) / "docker" / "nginx" / "conf.d" / "kura.conf").read_text(encoding="utf-8")
+        https_server = nginx_site.split("listen 443 ssl;")[1]
+        # Django also sends HSTS; nginx hides that copy so the response has exactly one.
+        self.assertIn("proxy_hide_header Strict-Transport-Security;", https_server)
+        # nginx's own responses (429, 404) get a strict CSP; Django's pages keep their own.
+        self.assertIn("map $upstream_http_content_security_policy $kura_fallback_csp", nginx_site)
+        self.assertIn("add_header Content-Security-Policy $kura_fallback_csp always;", https_server)
+        self.assertIn('add_header Cross-Origin-Resource-Policy "same-origin" always;', https_server)
