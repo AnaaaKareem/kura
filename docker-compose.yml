@@ -217,7 +217,6 @@ services:
       test: ["CMD", "python", "-c", "import os, ssl, urllib.request; mtls = os.environ.get('MTLS_ENABLED', 'False').lower() in ('true', '1'); ctx = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile='/certs/internal/ca.crt') if mtls else None; ctx.load_cert_chain('/certs/internal/web.crt', '/certs/internal/web.key') if mtls else None; ctx.check_hostname = False if mtls else None; urllib.request.urlopen('https://127.0.0.1:8443/login/' if mtls else 'http://127.0.0.1:8000/login/', context=ctx)"]
       interval: 15s
       timeout: 5s
-      retries: 3
       start_period: 15s
 
   # Collect static files on every "docker compose up" into the shared static_data volume.
@@ -356,9 +355,7 @@ services:
           memory: 32M
     healthcheck:
       test: ["CMD", "postfix", "status"]
-      interval: 30s
       timeout: 5s
-      retries: 3
       start_period: 10s
 
   # Breach-check proxy (tinyproxy, built from docker/breach-proxy on a pinned Alpine image).
@@ -392,9 +389,7 @@ services:
     # Healthy when tinyproxy is listening on its port.
     healthcheck:
       test: ["CMD", "nc", "-z", "127.0.0.1", "8888"]
-      interval: 30s
       timeout: 5s
-      retries: 3
       start_period: 5s
 
   # Nginx Alpine accepts TLS 1.3 only, with HSTS, rate limits, a 25MB body limit and hidden server tokens.
@@ -410,6 +405,12 @@ services:
       - /var/cache/nginx:size=64M,mode=1777
       - /var/run:size=16M,mode=1777
       - /tmp:size=64M,mode=1777
+      # Nginx renders the virtual host template into this writable in-memory directory.
+      - /etc/nginx/conf.d:size=1M,mode=0755
+    environment:
+      # Substitute only the configured host; leave nginx variables unchanged.
+      KURA_PUBLIC_HOSTNAME: "${KURA_PUBLIC_HOSTNAME:-kura.example.com}"
+      NGINX_ENVSUBST_FILTER: "^KURA_PUBLIC_HOSTNAME$"
     # The only ports published on every interface: visitors connect here directly.
     # Port 80 only redirects to HTTPS (docker/nginx/conf.d/kura.conf).
     # The host firewall (docker/nftables/kura.nft) allows 80 and 443 in.
@@ -418,7 +419,7 @@ services:
       - "443:443"
     volumes:
       - ./docker/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
-      - ./docker/nginx/conf.d:/etc/nginx/conf.d:ro
+      - ./docker/nginx/conf.d/kura.conf:/etc/nginx/templates/kura.conf.template:ro
       # Public HTTPS certificate, then Nginx's own internal mTLS files.
       - ./certs/kura.crt:/etc/nginx/certs/kura.crt:ro
       - ./certs/kura.key:/etc/nginx/certs/kura.key:ro
@@ -459,7 +460,6 @@ services:
       test: ["CMD-SHELL", "wget -q --no-check-certificate --spider https://127.0.0.1:443/login/ || exit 1"]
       interval: 10s
       timeout: 5s
-      retries: 3
       start_period: 5s
 
   # Web Application Firewall Service (Coraza WAF with OWASP Core Rule Set v4) Request path: Nginx --mTLS--> WAF --mTLS--> Django.
@@ -514,7 +514,6 @@ services:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8081/healthz"]
       interval: 10s
       timeout: 5s
-      retries: 3
       start_period: 10s
 
   # The official multi-architecture ClamAV image scans uploads in memory over INSTREAM on port 3310.
@@ -579,7 +578,6 @@ services:
       # crowdsecurity/linux adds the base parsers the others depend on.
       # crowdsecurity/sshd bans SSH brute force found in the VM's auth log.
       COLLECTIONS: "crowdsecurity/linux crowdsecurity/sshd crowdsecurity/nginx crowdsecurity/http-cve crowdsecurity/base-http-scenarios"
-      BOUNCER_KEY_FIREWALL_FILE: /run/secrets/crowdsec_bouncer_key
     volumes:
       - ./docker/crowdsec/acquis.yaml:/etc/crowdsec/acquis.yaml:ro
       - ./docker/crowdsec/profiles.yaml:/etc/crowdsec/profiles.yaml:ro
@@ -599,8 +597,12 @@ services:
       - ./docker/crowdsec/scenarios/reset-abuse.yaml:/etc/crowdsec/scenarios/kura-reset-abuse.yaml:ro
       - crowdsec_data:/var/lib/crowdsec/data
       - crowdsec_config:/etc/crowdsec
+    # The image registers a bouncer from each /run/secrets/bouncer_key_<name> file, so the
+    # host bouncer is "firewall" with the generated key. A BOUNCER_KEY_* variable is taken
+    # literally, so pointing one at a file path made the path itself the key.
     secrets:
-      - crowdsec_bouncer_key
+      - source: crowdsec_bouncer_key
+        target: bouncer_key_firewall
     # No "frontend": CrowdSec reads every log through the Docker API proxy and needs no access to nginx or the WAF over the network.
     networks:
       - observability
@@ -633,7 +635,6 @@ services:
       test: ["CMD", "cscli", "lapi", "status"]
       interval: 15s
       timeout: 5s
-      retries: 3
       start_period: 15s
 
   # NOTE: the CrowdSec nftables firewall bouncer is NOT a container.
@@ -713,11 +714,10 @@ services:
       test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:9090/-/healthy || exit 1"]
       interval: 15s
       timeout: 5s
-      retries: 3
       start_period: 15s
 
-  # Alertmanager groups critical alerts for Telegram using bot credentials from Docker secrets.
-  # Keep it on the internal observability network.
+  # Alertmanager groups operational alerts for Telegram using Docker secrets.
+  # The observability network supplies its route to Telegram.
   alertmanager:
     image: prom/alertmanager:v0.34.2@sha256:39d8bb3966c694a124428a3a88fbcffd40bd069129ecd47c059f8a3f17c55f3b
     logging: *default-logging
@@ -728,15 +728,11 @@ services:
       - --storage.path=/alertmanager
     volumes:
       - ./docker/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
-      # Only the CA certificate, to check the mail relay's certificate.
-      - ./certs/internal/ca.crt:/certs/ca.crt:ro
     secrets:
       - telegram_bot_token
       - telegram_chat_id
     networks:
       - observability
-      # Alert emails go to the Postfix relay here (it accepts 172.28.30.0/24).
-      - mail
     read_only: true
     tmpfs:
       - /alertmanager:size=32M,mode=1777
@@ -758,7 +754,6 @@ services:
       test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:9093/-/healthy || exit 1"]
       interval: 15s
       timeout: 5s
-      retries: 3
       start_period: 10s
 
   # Alloy collects Nginx logs and telemetry for Loki and Prometheus.
@@ -817,9 +812,7 @@ services:
     # The image has bash but no curl or wget, so bash's /dev/tcp sends the request.
     healthcheck:
       test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/12345 && printf 'GET /-/ready HTTP/1.0\\r\\n\\r\\n' >&3 && head -n 1 <&3 | grep -q ' 200 '"]
-      interval: 30s
       timeout: 5s
-      retries: 3
       start_period: 20s
     mem_limit: 256m
     cpus: 0.5
@@ -916,7 +909,6 @@ services:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:2375/_ping"]
       interval: 15s
       timeout: 5s
-      retries: 3
       start_period: 10s
 
   # Grafana binds to 127.0.0.1 with provisioned dashboards and an admin password from a Docker secret.
@@ -986,7 +978,6 @@ services:
       test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:3000/api/health || exit 1"]
       interval: 15s
       timeout: 5s
-      retries: 3
       start_period: 15s
 
   # Secrets & Cryptographic Management (HashiCorp Vault) Encrypts authenticator (TOTP) seeds with its Transit engine; Django only ever stores the ciphertext. HTTPS only (certificate from our internal CA).
@@ -1037,7 +1028,6 @@ services:
       test: ["CMD-SHELL", "vault status > /dev/null; [ $$? -le 2 ]"]
       interval: 15s
       timeout: 5s
-      retries: 3
       start_period: 10s
 
 # frontend receives external traffic through Nginx.
