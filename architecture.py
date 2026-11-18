@@ -18,9 +18,8 @@ How to read the picture:
     - Each box with a title (a "cluster") is one layer of the system.
     - Each arrow is a connection. Its label says the protocol and, where it
       matters, the security on it (TLS, mTLS, AppRole, ...).
-    - Solid arrows are live traffic. Dashed arrows are designed but not active
-      yet (off-site backups need a Backblaze B2 account; the mail relay
-      needs the provider's login).
+    - Solid arrows show configured traffic; deployments still need valid
+      credentials and live delivery checks. Dashed arrows are planned.
 """
 
 import os
@@ -130,10 +129,9 @@ with Diagram(
             grafana = Grafana("Grafana\n127.0.0.1:3000\n3 dashboards,\nadmin + viewer")
 
     # Places outside the server.
-    mail_provider = Server("Mail provider\n(planned: Mailgun sandbox,\nlogin not set)")
-    telegram = Telegram("Telegram\n(critical alerts)")
+    mail_provider = Server("Gmail SMTP\n(application email)")
+    telegram = Telegram("Telegram\n(operational alerts)")
     breach_service = Server("HaveIBeenPwned\n(k-anonymity range API)")
-    offsite = Storage("Backblaze B2\n(planned off-site copy)")
 
     # Arrows: how a normal web request travels.
     # Visitors connect straight to the VM: the host firewall lets 443 (and 80, which only redirects to HTTPS) through to nginx.
@@ -149,7 +147,6 @@ with Diagram(
     vault >> Edge(label="creates 15-minute users") >> database
     django_app >> Edge(label="scan upload") >> clamav
     database >> Edge(label="WAL archive") >> backups
-    backups >> Edge(label="encrypted copy (planned)", style="dashed") >> offsite
 
     # Breached-password check: Django -> proxy -> HaveIBeenPwned. TLS runs end to end, so the proxy only forwards encrypted bytes.
     django_app >> Edge(label="5-char hash prefix,\nHTTPS tunnel") >> breach_proxy
@@ -157,7 +154,7 @@ with Diagram(
 
     # Outgoing email: outbox -> relay -> provider.
     django_app >> Edge(label="outbox job, TLS") >> relay
-    relay >> Edge(label="verified TLS (planned)", style="dashed") >> mail_provider
+    relay >> Edge(label="verified STARTTLS") >> mail_provider
 
     # Monitoring: logs and metrics flow in, alerts flow out.
     alloy >> Edge(label="container logs") >> loki
@@ -165,8 +162,7 @@ with Diagram(
     alloy >> Edge(label="pg metrics (cert login)") >> database
     loki >> Edge(label="SIEM alerts") >> alertmanager
     prometheus >> Edge(label="metric alerts") >> alertmanager
-    alertmanager >> Edge(label="all alerts, email") >> relay
-    alertmanager >> Edge(label="critical only") >> telegram
+    alertmanager >> Edge(label="all alerts") >> telegram
     grafana >> Edge(label="queries") >> loki
     grafana >> Edge(label="queries") >> prometheus
     grafana >> Edge(label="alerts view") >> alertmanager
