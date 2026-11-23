@@ -370,6 +370,8 @@ CONTENT_SECURITY_POLICY = {
         "connect-src": ("'self'",),
         "frame-ancestors": ("'none'",),
         "form-action": ("'self'",),
+        "base-uri": ("'self'",),
+        "object-src": ("'none'",),
     }
 }
 
@@ -381,6 +383,11 @@ LOGGING = {
         "security": {
             "format": "time=%(asctime)s level=%(levelname)s logger=%(name)s %(message)s",
             "datefmt": "%Y-%m-%dT%H:%M:%S%z",
+        },
+    },
+    "filters": {
+        "redact_secrets": {
+            "()": "kura.logging_utils.RedactSecretsFilter",
         },
     },
     "handlers": {
@@ -399,7 +406,7 @@ LOGGING = {
             "level": "INFO",
             "propagate": False,
         },
-        "django.request": {"handlers": ["console"], "level": "WARNING", "propagate": False},
+        "django.request": {"handlers": ["console"], "level": "INFO", "propagate": False, "filters": ["redact_secrets"]},
         "django.security": {"handlers": ["console"], "level": "WARNING", "propagate": False},
         "axes": {"handlers": ["console"], "level": "WARNING", "propagate": False},
     },

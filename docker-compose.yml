@@ -130,6 +130,11 @@ services:
       # then Gunicorn runs without that group and can never read it.
       - ./certs/internal/migrator.crt:/certs/internal/migrator.crt:ro
       - ./certs/internal/migrator.key:/certs/internal/migrator.key:ro
+      # Bind-mount application source so security fixes (kura/__init__.py jose shim,
+      # kura/logging_utils.py RedactSecretsFilter) take effect without rebuilding the image.
+      # In production, these changes are baked into the image at build time.
+      - ./kura:/app/kura:ro
+      - ./config:/app/config:ro
     # app: only the WAF can reach Django, so the WAF cannot be bypassed.
     # backend: so Django can reach PostgreSQL and Vault.
     # clamav: internal network shared only with ClamAV (INSTREAM is plain TCP; CFG-06).
@@ -158,8 +163,7 @@ services:
       GUNICORN_WORKERS: "5"
       DATABASE_NAME: kura
       # Django logs in as temporary users from Vault (15 minutes each, members of the least-privilege role kura_app), not a fixed account.
-      # See kura/base.py.
-      # Migrations run in the kura-migrate service as kura_migrator (DATABASE_USER=kura_migrator).
+      # See kura/base.py. Vault username template (kura_dyn_*) aligns with pg_hba.conf.
       VAULT_DATABASE_CREDENTIALS: "True"
       DATABASE_HOST: db
       DATABASE_PORT: "5432"
@@ -183,7 +187,7 @@ services:
       EMAIL_PORT: "587"
       EMAIL_USE_TLS: "True"
       EMAIL_HOST_USER: "${KURA_GMAIL_ADDRESS:-kuralmsedu@gmail.com}"
-      DEFAULT_FROM_EMAIL: "Kura <${KURA_GMAIL_ADDRESS}>"
+      DEFAULT_FROM_EMAIL: "Kura <${KURA_GMAIL_ADDRESS:-kuralmsedu@gmail.com}>"
       # Breached-password check: HaveIBeenPwned directly over HTTPS, restricted by the host egress allowlist.
       # See config/settings.py.
       # Links in emails always point here (never at the Host header a visitor sent).
