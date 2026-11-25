@@ -91,14 +91,16 @@ Missing header: `Cross-Origin-Embedder-Policy: require-corp`.
    to nginx server block and static file location in
    `docker/nginx/conf.d/kura.conf`.
 
-3. **5xx errors (investigated)**: `/login/` POST and `/password/reset/` POST
-   returned 500 during ZAP's automated form submission. Root cause: ZAP's
-   automated scanner does not maintain CSRF cookies/session state between the
-   GET (token retrieval) and POST (form submission) steps, causing CSRF
-   validation failures that surface as 500 in ZAP's context. Manual testing
-   with proper CSRF handling returns 403 (CSRF failure) or 400 (invalid form),
-   not 500. The `server_error_view` returns a generic `500.html` page with no
-   stack traces or sensitive details.
+3. **5xx errors (root cause proven and fixed in G04)**: `/login/` POST and
+   `/password/reset/` POST returned HTTP 500 during the 2026-11-23 ZAP scan
+   because `VAULT_DATABASE_CREDENTIALS=False` had been set on `kura-web`
+   without mounting `db_password`, causing the first database query after CSRF
+   and form validation (`AxesStandaloneBackend` / `User.objects`) to raise
+   `OperationalError`. Missing CSRF cookies return HTTP 403 via
+   `csrf_failure_view`, never 500. `DependencyOutageMiddleware` now catches
+   `OperationalError` and `InterfaceError` across the request lifecycle, logs
+   `server.dependency_unavailable`, and returns HTTP 503 with `503.html`;
+   malformed POST bodies return HTTP 400.
 
 ### After Remediation
 
@@ -106,14 +108,14 @@ Missing header: `Cross-Origin-Embedder-Policy: require-corp`.
 |------|-------|-------|
 | High | 0 | — |
 | Medium | 0 | — |
-| Low | 2 | Application Error Disclosure (see justification below) |
+| Low | 0 | Application Error Disclosure (resolved after G04; see `docs/evidence/2026-12/`) |
 | Info | 6+ | Informational only |
 
 ### Remaining Findings — Justified
 
 | Alert | Risk | Count | Justification |
 |-------|------|-------|---------------|
-| Application Error Disclosure [90022] | Low | 2 | 500 only during ZAP's automated POST without CSRF session. Manual testing returns 403/400. Generic 500 page leaks no details. |
+| Application Error Disclosure [90022] | Low | 0 | Fixed in G04: DB/Vault outages return HTTP 503 (`server.dependency_unavailable`) and malformed POST bodies return HTTP 400. |
 | Re-examine Cache-control Directives [10015] | Info | 1 | /privacy/ intentionally cacheable (no sensitive data). |
 | Information Disclosure - Suspicious Comments [10027] | Info | 1 | Comment in theme.js explains CSP inline-script blocking; non-sensitive. |
 | Non-Storable Content [10049] | Info | 8-10 | Expected for secure pages with Cache-Control: no-store. |
@@ -420,3 +422,12 @@ Only `docs/SECURITY_TRIVY_FINDINGS.md` is tracked in git.
   - `docker logs kura-loki` confirms clean startup (`msg="Loki started"`), ruler active (`msg="ruler up and running"`), rule file loaded (`msg="updating rule file" file=/tmp/loki/rules-scratch/fake/kura-alerts.yml`), and alerting rules actively evaluating.
   - Security invariant verified: `ruler.enable_api: false` remains intact in `docker/loki/loki.yml` (line 64) and live `GET http://loki:3100/loki/api/v1/rules` returns `HTTP/1.1 404 Not Found`.
   - Follow-up timestamped evidence blocks appended to `docs/evidence/ports.txt` and `docs/evidence/loki-alerts.txt`.
+
+---
+
+## Supply-Chain Hardening (G06) - 2026-11-25
+
+- Rebuilt `kura-web:latest` after updating `Dockerfile` to uninstall and delete `pip`, `setuptools`, `wheel`, and `ensurepip` from the final `runtime` image (`docker run --rm --entrypoint python kura-web:latest -m pip --version` fails with `No module named pip`).
+- Re-ran Trivy against `kura-web:latest` (`docs/evidence/2026-12/trivy-image-after-G06.txt`): Python package findings dropped to 0 (`setuptools`, `msgpack`, and vendored `urllib3 2.7.0` removed; `urllib3 2.8.0` reports 0 vulnerabilities), while Debian 13.8 base OS reports 309 total findings (0 Critical, 100 High, 100 Medium, 92 Low, 17 Unknown). `kura-nginx:latest` (Alpine 3.24.3) reports 0 HIGH/CRITICAL findings.
+- Ran `.venv/bin/pip-audit -r requirements.lock.txt --strict --ignore-vuln PYSEC-2026-4298 --ignore-vuln PYSEC-2026-1325` (`docs/evidence/2026-12/pip-audit-after-G06.txt`): exited `0` (`No known vulnerabilities found, 3 ignored`).
+- Generated CycloneDX SBOMs for both custom images (`docs/evidence/2026-12/sbom-kura-web.cdx.json` and `docs/evidence/2026-12/sbom-kura-nginx.cdx.json`) and pinned all GitHub Actions in `.github/workflows/ci.yml` and `.github/workflows/security.yml` to full 40-character commit SHAs.

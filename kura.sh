@@ -18,7 +18,7 @@ CERT_DIR="certs/internal"
 SECRETS_DIR="secrets"
 
 # Secrets Kura generates itself with a cryptographic random generator.
-GENERATED_SECRETS="db_password backup_encryption_key django_secret_key crowdsec_bouncer_key grafana_admin_password grafana_viewer_password"
+GENERATED_SECRETS="db_password backup_encryption_key django_secret_key log_hmac_key crowdsec_bouncer_key grafana_admin_password grafana_viewer_password"
 # Secrets that come from outside services or from Vault.
 # We cannot generate these, so setup creates an empty file and says where the value comes from.
 EXTERNAL_SECRETS="telegram_bot_token telegram_chat_id vault_role_id vault_secret_id"
@@ -87,7 +87,7 @@ is_running() {
 secret_owner() {
     case "$1" in
         db_password|backup_encryption_key) echo 26 ;;          # "postgres" in the pgEdge image
-        django_secret_key|vault_role_id|vault_secret_id) echo 10001 ;;  # "kura" in our Dockerfile
+        django_secret_key|log_hmac_key|vault_role_id|vault_secret_id) echo 10001 ;;  # "kura" in our Dockerfile
         grafana_admin_password) echo 472 ;;                    # "grafana" in the Grafana image
         telegram_bot_token|telegram_chat_id) echo 65534 ;;     # "nobody" in the Alertmanager image
         *) echo 0 ;;  # crowdsec_bouncer_key (read as root), host-only files
@@ -170,6 +170,8 @@ Setup
   vault-init         One-time Vault setup (unseal key, Transit, database users, PKI, AppRoles),
                      then switch every service to Vault-issued certificates
   vault-add-name N   Add service name N to Vault's kura-service certificate role
+  vault-add-receipts-key  Create the ECDSA kura-receipts signing key and refresh kura-web policy
+  vault-rotate-approle  Rotate Django's kura-web AppRole secret ID, destroy old accessors, restart web
   renew-certs        Renew internal certificates from Vault and reload services (weekly cron)
   grafana-users      Check the Grafana admin login and create the read-only "viewer" account
                      (--reset-password resets both passwords to the secret files)
@@ -185,6 +187,8 @@ Operations
                      the host firewall egress allowlists (every-10-minutes cron)
   restore-drill [T]  Restore the backup (latest, or time T) into a throwaway database
                      and compare row counts with the live one; the live database is untouched
+  fim-baseline       Record SHA-256 baseline hashes of host security/compose configs (G17)
+  fim-check          Verify host security/compose configs against recorded SHA-256 baseline (G17)
   help               This list
 
 Destructive steps (ask for YES, or pass --force):
@@ -490,6 +494,11 @@ cmd_vault_init() {
     # Vault Transit keeps old key versions, so previously encrypted seeds and file keys still decrypt (LOG-05).
     vault_root write transit/keys/kura-mfa/config auto_rotate_period=720h > /dev/null
     vault_root write transit/keys/kura-files/config auto_rotate_period=720h > /dev/null
+    # ECDSA P-256 key for non-repudiable submission receipts and grade decisions (G05).
+    if ! vault_root read transit/keys/kura-receipts > /dev/null 2>&1; then
+        vault_root write -f transit/keys/kura-receipts type=ecdsa-p256 > /dev/null
+    fi
+    vault_root write transit/keys/kura-receipts/config auto_rotate_period=720h > /dev/null
 
     # 5. Temporary database users.
     say "[5/9] Setting up temporary database users..."
@@ -647,6 +656,29 @@ show_root_token_on_failure() {
     fi
 }
 
+# Obtain a short-lived root token by prompting for the Vault unseal key.
+# Always sets an EXIT trap to revoke the temporary root token.
+obtain_temp_root_token() {
+    printf "Unseal key (input hidden): "
+    stty -echo 2>/dev/null || true
+    read -r UNSEAL_KEY
+    stty echo 2>/dev/null || true
+    echo ""
+    # Remove spaces, tabs and line breaks that often come along when pasting.
+    UNSEAL_KEY=$(printf '%s' "$UNSEAL_KEY" | tr -d ' \t\r\n')
+
+    # Cancel any earlier attempt that was left unfinished (e.g. a wrong key).
+    vault_cli operator generate-root -cancel > /dev/null 2>&1 || true
+    OTP=$(vault_cli operator generate-root -generate-otp)
+    NONCE=$(vault_cli operator generate-root -init -otp="$OTP" -format=json | grep '"nonce"' | cut -d'"' -f4)
+    ENCODED=$(printf '%s' "$UNSEAL_KEY" | vault_cli write -field=encoded_root_token sys/generate-root/update key=- nonce="$NONCE")
+    ROOT_TOKEN=$(vault_cli operator generate-root -decode="$ENCODED" -otp="$OTP")
+    UNSEAL_KEY=""
+
+    # Always revoke the temporary root token at the end, even if a step fails.
+    trap revoke_root_token EXIT
+}
+
 # vault-add-name
 
 # Add a service name to Vault's "kura-service" certificate role on a Vault that is already set up.
@@ -665,29 +697,9 @@ cmd_vault_add_name() {
         return 0
     fi
 
-    # 1. Ask for the unseal key without showing it on screen.
-    printf "Unseal key (input hidden): "
-    stty -echo 2>/dev/null || true
-    read -r UNSEAL_KEY
-    stty echo 2>/dev/null || true
-    echo ""
-    # Remove spaces, tabs and line breaks that often come along when pasting.
-    UNSEAL_KEY=$(printf '%s' "$UNSEAL_KEY" | tr -d ' \t\r\n')
+    obtain_temp_root_token
 
-    # 2. Make a temporary root token.
-    # Vault returns it encoded with a one-time password (OTP); only someone holding both can decode it.
-    # Cancel any earlier attempt that was left unfinished (e.g. a wrong key).
-    vault_cli operator generate-root -cancel > /dev/null 2>&1 || true
-    OTP=$(vault_cli operator generate-root -generate-otp)
-    NONCE=$(vault_cli operator generate-root -init -otp="$OTP" -format=json | grep '"nonce"' | cut -d'"' -f4)
-    ENCODED=$(printf '%s' "$UNSEAL_KEY" | vault_cli write -field=encoded_root_token sys/generate-root/update key=- nonce="$NONCE")
-    ROOT_TOKEN=$(vault_cli operator generate-root -decode="$ENCODED" -otp="$OTP")
-    UNSEAL_KEY=""
-
-    # Always revoke the temporary root token at the end, even if a step fails.
-    trap revoke_root_token EXIT
-
-    # 3. Read the current allowed names and add the new one (if not there yet).
+    # Read the current allowed names and add the new one (if not there yet).
     # "patch" changes ONLY allowed_domains; "write" would reset the role's other settings (lifetimes, key type, flags) to their defaults.
     CURRENT=$(vault_root read -field=allowed_domains pki_int/roles/kura-service | tr -d '[]' | tr ' ' ',')
     case ",$CURRENT," in
@@ -698,6 +710,59 @@ cmd_vault_add_name() {
     esac
     vault_root patch pki_int/roles/kura-service allowed_domains="$CURRENT,$NEW_NAME" > /dev/null
     say "kura-service now allows: $CURRENT,$NEW_NAME"
+}
+
+# vault-rotate-approle
+
+# Mint a new secret ID for Django's kura-web AppRole, write it to secrets/vault_secret_id.txt,
+# restart web so it picks up the new Docker secret, and destroy all prior secret ID accessors.
+cmd_vault_rotate_approle() {
+    need_root vault-rotate-approle
+    if planned "mint a new Vault secret ID for kura-web, update secrets/vault_secret_id.txt, restart web, and destroy old accessors"; then
+        return 0
+    fi
+    confirm "This mints a new Vault secret ID for kura-web, destroys old secret ID accessors, and restarts web."
+
+    obtain_temp_root_token
+
+    OLD_ACCESSORS=$(vault_root list -format=json auth/approle/role/kura-web/secret-id 2>/dev/null | python3 -c 'import json, sys; data = json.load(sys.stdin); print("\n".join(data)) if isinstance(data, list) else None' || true)
+
+    say "Minting new kura-web secret ID..."
+    (
+        umask 077
+        vault_root write -f -field=secret_id auth/approle/role/kura-web/secret-id > "$SECRETS_DIR/vault_secret_id.txt"
+    )
+    fix_secret_file vault_secret_id
+
+    say "Recreating web service to load the new secret..."
+    docker compose up -d web
+
+    if [ -n "$OLD_ACCESSORS" ]; then
+        for acc in $OLD_ACCESSORS; do
+            vault_root write auth/approle/role/kura-web/secret-id-accessor/destroy secret_id_accessor="$acc" > /dev/null
+        done
+        say "Destroyed previous kura-web secret ID accessor(s)"
+    fi
+}
+
+# vault-add-receipts-key
+
+# Create the ECDSA P-256 signing key "kura-receipts" and reload the kura-web policy
+# on an already-initialized Vault installation (idempotent).
+cmd_vault_add_receipts_key() {
+    if planned "ensure transit/keys/kura-receipts (ecdsa-p256) exists and reload kura-web Vault policy"; then
+        return 0
+    fi
+    obtain_temp_root_token
+    if ! vault_root read transit/keys/kura-receipts > /dev/null 2>&1; then
+        vault_root write -f transit/keys/kura-receipts type=ecdsa-p256 > /dev/null
+        say "Created transit/keys/kura-receipts (ecdsa-p256)"
+    else
+        skip "transit/keys/kura-receipts already exists"
+    fi
+    vault_root write transit/keys/kura-receipts/config auto_rotate_period=720h > /dev/null
+    vault_root policy write kura-web /vault/policies/kura-web.hcl > /dev/null
+    say "Updated kura-web Vault policy"
 }
 
 # Revoke the temporary root token made by vault-add-name.
@@ -999,6 +1064,7 @@ fail() { echo "[FAIL] $*"; FAILED=$((FAILED + 1)); }
 # As another user, unreadable files are reported as failures.
 cmd_preflight() {
     check_compose_config
+    check_no_inline_secrets
     check_django_deploy
     check_debug_off
     check_secret_values
@@ -1021,6 +1087,43 @@ check_compose_config() {
         pass "docker compose config is valid"
     else
         fail "docker compose config reports an error (run: docker compose config --quiet)"
+    fi
+}
+
+# Reject literal secret, password, token, or key values inside Compose environment blocks.
+check_no_inline_secrets() {
+    findings=$(docker compose --profile tools config --format json 2>/dev/null | python3 -c '
+import json, re, sys
+config = json.load(sys.stdin)
+allowlist = {
+    "VAULT_TRANSIT_KEY",
+    "VAULT_FILES_KEY",
+    "VAULT_RECEIPTS_KEY",
+    "DB_SSL_KEY",
+    "POSTGRES_PASSWORD_FILE",
+    "GF_SECURITY_ADMIN_PASSWORD__FILE",
+}
+pattern = re.compile(r"(?i)(?:secret|password|token|_key|secret_id|role_id)$")
+for svc_name, svc in config.get("services", {}).items():
+    env = svc.get("environment") or {}
+    if isinstance(env, dict):
+        items = env.items()
+    else:
+        items = [tuple(x.split("=", 1)) if "=" in x else (x, "") for x in env]
+    for key, val in items:
+        if key in allowlist:
+            continue
+        if pattern.search(str(key)) and str(val or "").strip() != "":
+            print(f"{svc_name}: {key}")
+')
+    if [ -n "$findings" ]; then
+        while IFS= read -r line; do
+            fail "inline secret in compose environment: $line"
+        done <<EOF
+$findings
+EOF
+    else
+        pass "no inline secrets in docker-compose.yml environment blocks"
     fi
 }
 
@@ -1506,6 +1609,81 @@ cmd_restore_drill() {
     echo "  docker rm -f $DRILL_CONTAINER && docker volume rm $DRILL_VOLUME"
 }
 
+# fim-baseline / fim-check
+
+# Compute deterministic SHA-256 digests over critical host, compose, WAF, and firewall configs (G17).
+fim_collect_hashes() {
+    FIM_ROOT="${KURA_FIM_ROOT:-$PWD}"
+    python3 -c '
+import hashlib, json, os, sys
+root = os.path.abspath(sys.argv[1])
+targets = []
+for rel in ("docker-compose.yml", "Dockerfile", "gunicorn.conf.py", "config/settings.py"):
+    p = os.path.join(root, rel)
+    if os.path.isfile(p):
+        targets.append((rel, p))
+docker_dir = os.path.join(root, "docker")
+if os.path.isdir(docker_dir):
+    for cur, _, files in sorted(os.walk(docker_dir)):
+        for fn in sorted(files):
+            fp = os.path.join(cur, fn)
+            targets.append((os.path.relpath(fp, root), fp))
+for host_abs in ("/etc/nftables.d/kura.nft", "/etc/ssh/sshd_config.d/kura-sshd.conf"):
+    if os.path.isfile(host_abs) and os.access(host_abs, os.R_OK):
+        targets.append((host_abs, host_abs))
+manifest = {}
+for key, fp in sorted(set(targets)):
+    h = hashlib.sha256()
+    with open(fp, "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    manifest[key] = h.hexdigest()
+print(json.dumps(manifest, sort_keys=True, indent=2))
+' "$FIM_ROOT"
+}
+
+cmd_fim_baseline() {
+    BASELINE_FILE="${KURA_FIM_BASELINE:-/var/lib/kura/fim-baseline.json}"
+    if planned "write host file-integrity baseline to $BASELINE_FILE"; then
+        return 0
+    fi
+    mkdir -p "$(dirname "$BASELINE_FILE")"
+    (
+        umask 077
+        fim_collect_hashes > "$BASELINE_FILE"
+    )
+    chmod 600 "$BASELINE_FILE"
+    say "Wrote FIM baseline to $BASELINE_FILE"
+}
+
+cmd_fim_check() {
+    BASELINE_FILE="${KURA_FIM_BASELINE:-/var/lib/kura/fim-baseline.json}"
+    if planned "verify host files against $BASELINE_FILE"; then
+        return 0
+    fi
+    [ -f "$BASELINE_FILE" ] || die "FIM baseline not found at $BASELINE_FILE (run fim-baseline first)."
+    CURRENT_JSON=$(fim_collect_hashes)
+    python3 -c '
+import json, sys
+baseline = json.load(open(sys.argv[1], encoding="utf-8"))
+current = json.loads(sys.argv[2])
+changed = 0
+for path in sorted(set(baseline) | set(current)):
+    if path not in current:
+        print(f"event=\"fim.changed\" path={json.dumps(path)} reason=\"missing\"")
+        changed += 1
+    elif path not in baseline:
+        print(f"event=\"fim.changed\" path={json.dumps(path)} reason=\"added\"")
+        changed += 1
+    elif baseline[path] != current[path]:
+        print(f"event=\"fim.changed\" path={json.dumps(path)} reason=\"modified\"")
+        changed += 1
+if changed:
+    sys.exit(1)
+print("event=\"fim.ok\" checked=" + str(len(current)))
+' "$BASELINE_FILE" "$CURRENT_JSON"
+}
+
 # Command line
 
 # Options may appear anywhere; the first other word is the command and the rest are its arguments.
@@ -1536,6 +1714,8 @@ case "$COMMAND" in
     mtls-bootstrap) cmd_mtls_bootstrap ;;
     vault-init) cmd_vault_init ;;
     vault-add-name) cmd_vault_add_name "$ARGUMENT" ;;
+    vault-add-receipts-key) cmd_vault_add_receipts_key ;;
+    vault-rotate-approle) cmd_vault_rotate_approle ;;
     renew-certs) cmd_renew_certs ;;
     grafana-users) cmd_grafana_users ;;
     preflight) cmd_preflight ;;
@@ -1544,5 +1724,7 @@ case "$COMMAND" in
     app-metrics) cmd_app_metrics ;;
     egress-refresh) cmd_egress_refresh ;;
     restore-drill) cmd_restore_drill "$ARGUMENT" ;;
+    fim-baseline) cmd_fim_baseline ;;
+    fim-check) cmd_fim_check ;;
     *) die "Unknown command: $COMMAND (see ./kura.sh help)" ;;
 esac

@@ -19,8 +19,10 @@ services:
     logging: *default-logging
     container_name: kura-db
     restart: unless-stopped
-    ports:
-      - "5432:5432"
+    # Database stays on the internal backend network; never publish 5432 on host interfaces.
+    # For temporary local debugging only (never commit uncommented):
+    # ports:
+    #   - "127.0.0.1:5432:5432"
     read_only: true
     # Writable in-memory RAM partitions: temp files, PostgreSQL Unix sockets (used by the health check and pgBackRest), and pgBackRest log files.
     tmpfs:
@@ -154,8 +156,12 @@ services:
     # Django logs in as kura_app with its certificate, so it never needs it.
     # If Django were ever broken into, the attacker must not find the superuser password.
     # Migrations run in the kura-migrate service as kura_migrator before Gunicorn starts.
+    # AppRole bootstrap credentials come from Docker secrets (mode 600, owner 10001), never from environment variables, so they do not appear in docker inspect or process listings.
     secrets:
       - django_secret_key
+      - log_hmac_key
+      - vault_role_id
+      - vault_secret_id
     environment:
       DEBUG: "False"
       # Gunicorn worker processes (gunicorn.conf.py).
@@ -196,7 +202,6 @@ services:
       DB_SSL_ROOTCERT: "/certs/internal/ca.crt"
       DB_SSL_CERT: "/certs/internal/web.crt"
       DB_SSL_KEY: "/certs/internal/web.key"
-      # Vault AppRole login for Django (credentials from environment; no Docker secret files needed).
     # Runs as kura (UID 10001) with no entrypoint: gunicorn starts directly.
     # Migrations run in the kura-migrate service as kura_migrator before web starts.
     user: "10001:10001"
@@ -479,6 +484,7 @@ services:
       - ./docker/crowdsec/scenarios/login-bruteforce.yaml:/etc/crowdsec/scenarios/kura-login-bruteforce.yaml:ro
       - ./docker/crowdsec/scenarios/mfa-bruteforce.yaml:/etc/crowdsec/scenarios/kura-mfa-bruteforce.yaml:ro
       - ./docker/crowdsec/scenarios/idor-probing.yaml:/etc/crowdsec/scenarios/kura-idor-probing.yaml:ro
+      - ./docker/crowdsec/scenarios/honeypot-hit.yaml:/etc/crowdsec/scenarios/kura-honeypot-hit.yaml:ro
       - ./docker/crowdsec/scenarios/waf-repeat-offender.yaml:/etc/crowdsec/scenarios/kura-waf-repeat-offender.yaml:ro
       - ./docker/crowdsec/scenarios/reset-abuse.yaml:/etc/crowdsec/scenarios/kura-reset-abuse.yaml:ro
       - crowdsec_data:/var/lib/crowdsec/data
@@ -993,6 +999,8 @@ secrets:
     file: ./secrets/backup_encryption_key.txt
   django_secret_key:
     file: ./secrets/django_secret_key.txt
+  log_hmac_key:
+    file: ./secrets/log_hmac_key.txt
   crowdsec_bouncer_key:
     file: ./secrets/crowdsec_bouncer_key.txt
   grafana_admin_password:

@@ -10,6 +10,8 @@ For the full list of settings and their values, see
 https://docs.djangoproject.com/en/6.1/ref/settings/
 """
 
+import hashlib
+import hmac
 import os
 from pathlib import Path
 
@@ -62,6 +64,13 @@ if not DEBUG:
             "or set a random SECRET_KEY of at least 50 characters."
         )
 
+# Separate HMAC key for tamper-evident security log chains (G11), derived with domain separation when no dedicated secret exists.
+LOG_HMAC_KEY = read_secret(
+    "log_hmac_key",
+    os.environ.get("LOG_HMAC_KEY")
+    or hmac.new(SECRET_KEY.encode("utf-8"), b"kura-log-hmac-v1", hashlib.sha256).hexdigest(),
+)
+
 ALLOWED_HOSTS = os.environ.get("ALLOWED_HOSTS", "localhost,127.0.0.1,testserver").split(",")
 
 
@@ -102,6 +111,8 @@ MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
     # Content Security Policy header enforcement
     "csp.middleware.CSPMiddleware",
+    # Return HTTP 503 when PostgreSQL or Vault is unreachable instead of leaking an unhandled 500.
+    "kura.middleware.DependencyOutageMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
@@ -350,6 +361,13 @@ if not DEBUG:
     SECURE_HSTS_SECONDS = 31536000
     SECURE_HSTS_INCLUDE_SUBDOMAINS = True
     SECURE_HSTS_PRELOAD = True
+    # G14: __Host- prefix locks session and CSRF cookies to Secure, Path=/, and host-only scope.
+    SESSION_COOKIE_NAME = "__Host-kura_session"
+    CSRF_COOKIE_NAME = "__Host-kura_csrftoken"
+    SESSION_COOKIE_PATH = "/"
+    CSRF_COOKIE_PATH = "/"
+    SESSION_COOKIE_DOMAIN = None
+    CSRF_COOKIE_DOMAIN = None
     # On by default.
     # It may be turned off (SECURE_SSL_REDIRECT=False) only where nginx already redirects HTTP to HTTPS, as in docker-compose.yml, or for the plain-HTTP smoke test in CI.
     SECURE_SSL_REDIRECT = os.environ.get("SECURE_SSL_REDIRECT", "True").lower() == "true"
@@ -444,6 +462,8 @@ else:
 VAULT_TRANSIT_KEY = os.environ.get("VAULT_TRANSIT_KEY", "kura-mfa")
 # RSA-4096 Transit key used to wrap per-file AES-256-GCM data keys (FileContent.wrapped_key).
 VAULT_FILES_KEY = os.environ.get("VAULT_FILES_KEY", "kura-files")
+# ECDSA P-256 Transit key used to sign submission receipts and grade decisions (G05).
+VAULT_RECEIPTS_KEY = os.environ.get("VAULT_RECEIPTS_KEY", "kura-receipts")
 ALLOW_LEGACY_UNENCRYPTED_FILE_READS = os.environ.get("ALLOW_LEGACY_UNENCRYPTED_FILE_READS", "False").lower() in (
     "true",
     "1",
@@ -451,6 +471,7 @@ ALLOW_LEGACY_UNENCRYPTED_FILE_READS = os.environ.get("ALLOW_LEGACY_UNENCRYPTED_F
 VAULT_TRANSIT_MOUNT = os.environ.get("VAULT_TRANSIT_MOUNT", "transit")
 VAULT_DB_MOUNT = os.environ.get("VAULT_DB_MOUNT", "database")
 VAULT_DB_ROLE = os.environ.get("VAULT_DB_ROLE", "kura-app")
+KURA_HONEYTOKEN_EMAIL = os.environ.get("KURA_HONEYTOKEN_EMAIL", "it-support@kura.edu").strip().lower()
 
 # Multi-Factor Authentication (django-mfa2 / FIDO2 / WebAuthn Passkeys)
 MFA_SERVER_PATH = "mfa/"

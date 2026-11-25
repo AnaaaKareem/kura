@@ -258,12 +258,22 @@ class UserManager(BaseUserManager):
             raise ValueError("The Email field must be set")
         email = self.normalize_email(email)
         user = self.model(email=email, **extra_fields)
+        # Password complexity/HIBP validation runs in the calling forms before create_user; CLI/tests use create_user directly.
         if password:
-            user.set_password(password)
+            user.set_password(password)  # nosemgrep: python.django.security.audit.unvalidated-password.unvalidated-password
         else:
             user.set_unusable_password()
         user.save(using=self._db)
         return user
+
+    @classmethod
+    def normalize_email(cls, email):
+        """Normalize account emails consistently with NFKC and lowercase ASCII handling."""
+        if not email:
+            return ""
+        import unicodedata
+
+        return unicodedata.normalize("NFKC", str(email).strip()).strip().lower()
 
     def create_superuser(self, email, password=None, **extra_fields):
         """Create a user with active status and the Admin system role."""
@@ -771,10 +781,11 @@ class FileContent(models.Model):
 
 class OutgoingEmailStatus(models.TextChoices):
     """
-    Where an email is in the outbox: waiting, sent, or given up on.
+    Where an email is in the outbox: waiting, pending lookup, sent, or given up on.
     """
 
     PENDING = "pending", "Pending"
+    PENDING_LOOKUP = "pending_lookup", "Pending lookup"
     SENT = "sent", "Sent"
     FAILED = "failed", "Failed"
 
@@ -795,7 +806,7 @@ class OutgoingEmail(models.Model):
     to_email = models.EmailField(max_length=255)
     subject = models.CharField(max_length=200)
     body = models.TextField()
-    status = models.CharField(max_length=10, choices=OutgoingEmailStatus.choices, default=OutgoingEmailStatus.PENDING)
+    status = models.CharField(max_length=20, choices=OutgoingEmailStatus.choices, default=OutgoingEmailStatus.PENDING)
     attempts = models.PositiveSmallIntegerField(default=0)
     last_error = models.CharField(max_length=255, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -1036,6 +1047,7 @@ class AssessmentAttempt(models.Model):
     ip_address = models.GenericIPAddressField()
     user_agent = models.CharField(max_length=255, null=True, blank=True)
     submission_hash = FixedCharField(max_length=SHA256_HEX, null=True, blank=True)
+    submission_signature = models.TextField(blank=True, default="")
 
     class Meta:
         db_table = "assessment_attempts"
@@ -1099,10 +1111,12 @@ class Grade(models.Model):
         settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="finalized_grades"
     )
     finalized_at = models.DateTimeField(null=True, blank=True)
+    finalization_signature = models.TextField(blank=True, default="")
     released_by = models.ForeignKey(
         settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="released_grades"
     )
     released_at = models.DateTimeField(null=True, blank=True)
+    release_signature = models.TextField(blank=True, default="")
 
     class Meta:
         db_table = "grades"

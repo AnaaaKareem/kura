@@ -11,6 +11,7 @@ import socket
 import ssl
 import struct
 import time
+import unicodedata
 import urllib.parse
 import urllib.request
 import uuid
@@ -31,7 +32,7 @@ from django.core.paginator import Paginator
 from django.db import IntegrityError, transaction
 from django.db.models import Avg, Count, Q, Value
 from django.db.models.functions import Concat
-from django.http import Http404, HttpResponse, HttpResponseNotAllowed, JsonResponse
+from django.http import Http404, HttpResponse, HttpResponseNotAllowed, JsonResponse, UnreadablePostError
 from django.shortcuts import get_object_or_404, redirect, render
 from django.template import loader
 from django.urls import reverse
@@ -90,6 +91,15 @@ from .forms import (
     UserRoleChangeForm,
 )
 from .logging_utils import get_client_ip, hash_login_identifier, log_invalid_form, log_security_event
+from .text_safety import BIDI_AND_INVISIBLE
+from .signing import (
+    build_grade_payload,
+    build_submission_payload,
+    parse_signature_version,
+    public_key_pem,
+    sign_payload,
+    verify_payload,
+)
 from .models import (
     ALLOWED_UPLOAD_MIME_TYPES,
     MAX_UPLOAD_BYTES,
@@ -315,12 +325,26 @@ ALLOWED_EXTENSIONS_BY_MIME = {
 }
 
 
-def sanitize_filename(filename):
-    """Strip directory traversal paths and leading/trailing whitespace from an uploaded filename.
-    Returns 'download' if the name becomes empty.
+def sanitize_filename(filename, request=None):
+    """Strip traversal paths, NFKC-normalize, remove bidi/control characters, and cap length.
+    Returns 'download' if the name becomes empty, logging file.name_sanitized on change.
     """
-    clean_name = filename.replace("\\", "/").split("/")[-1].strip()
-    return clean_name or "download"
+    raw_base = (filename or "").replace("\\", "/").split("/")[-1].strip()
+    nfkc = unicodedata.normalize("NFKC", raw_base)
+    filtered = "".join(
+        ch for ch in nfkc if ch not in BIDI_AND_INVISIBLE and unicodedata.category(ch) not in ("Cc", "Cf")
+    )
+    collapsed = " ".join(filtered.split())
+    if len(collapsed) > 200:
+        stem, ext = os.path.splitext(collapsed)
+        if ext and len(ext) < 32:
+            collapsed = f"{stem[: 200 - len(ext)]}{ext}"
+        else:
+            collapsed = collapsed[:200]
+    clean_name = collapsed or "download"
+    if raw_base and clean_name != raw_base:
+        log_security_event(request, "file.name_sanitized", {"changed": True})
+    return clean_name
 
 
 def scan_file_for_malware(content_bytes):
@@ -478,7 +502,7 @@ def validate_and_save_upload(uploaded_file, user, request=None, log_context=None
             log_security_event(request, "file.upload_rejected", {"reason": "scanner_unavailable"}, level=logging.WARNING)
             raise
         detection = error.params["detection"]
-        original_filename = sanitize_filename(uploaded_file.name)
+        original_filename = sanitize_filename(uploaded_file.name, request=request)
         content_sha256 = hashlib.sha256(content_bytes).hexdigest()
 
         # Keep the rejected file for 7 days so an Admin can investigate.
@@ -524,7 +548,7 @@ def validate_and_save_upload(uploaded_file, user, request=None, log_context=None
     content_sha256 = hashlib.sha256(content_bytes).hexdigest()
 
     # The extension must match the detected type, so a valid PDF named .html cannot be stored and later downloaded under a web-page extension (INP-01).
-    original_filename = sanitize_filename(uploaded_file.name)
+    original_filename = sanitize_filename(uploaded_file.name, request=request)
     extension = os.path.splitext(original_filename)[1].lower()
     if extension not in ALLOWED_EXTENSIONS_BY_MIME.get(detected_mime_type, set()):
         log_security_event(request, "file.upload_rejected", {"reason": "extension_mismatch"}, level=logging.WARNING)
@@ -725,6 +749,39 @@ def not_found_view(request, exception):
     return render(request, "404.html", status=404)
 
 
+# High-signal deception routes that no legitimate Kura workflow ever hits (G09).
+HONEYPOT_PATHS = (
+    "wp-login.php",
+    "wp-admin/",
+    ".env",
+    ".git/config",
+    "phpmyadmin/",
+    "admin/login/",
+    "backup.sql",
+    "api/v1/users",
+)
+
+
+# nosemgrep: python.django.security.audit.csrf-exempt.no-csrf-exempt
+@login_not_required
+@csrf_exempt
+def honeypot_view(request):
+    """Return a normal 404 page for deception lure paths while logging high-confidence scanner alerts.
+
+    Who can use it: Anyone (registered without URL names specifically to trap unauthorized probing).
+    Security: Exempt from CSRF and login middleware so unauthenticated scanner GET/POST probes log
+    security.honeypot.hit cleanly for CrowdSec/Loki blocking while mutating zero application state (G09).
+    """
+    # path and method are automatically added by log_security_event(request, ...); pass empty details to avoid duplicate keys.
+    log_security_event(
+        request,
+        "security.honeypot.hit",
+        {},
+        level=logging.WARNING,
+    )
+    return render(request, "404.html", status=404)
+
+
 @login_not_required
 def server_error_view(request):
     """Show a generic 500 page and record unexpected server errors without touching the database.
@@ -734,7 +791,28 @@ def server_error_view(request):
     """
     log_security_event(request, "server.error", {}, logging.ERROR, include_actor=False)
     html_body = loader.get_template("500.html").render({})
-    return HttpResponse(html_body, status=500)
+    # Template 500.html is rendered with empty context so no user input can reach HttpResponse.
+    return HttpResponse(html_body, status=500)  # nosemgrep: python.django.security.audit.xss.direct-use-of-httpresponse.direct-use-of-httpresponse
+
+
+@login_not_required
+def receipts_public_key_view(request):
+    """Serve the public verification key used for offline receipt signature checks.
+
+    Who can use it: Anyone (anonymous students, staff, or external examiners).
+    Security: GET-only endpoint returning only non-secret ECDSA/Ed25519 public key PEM
+    bytes with public caching enabled so private signing keys remain isolated inside Vault.
+    """
+    if request.method != "GET":
+        return HttpResponseNotAllowed(["GET"])
+    try:
+        pem_text = public_key_pem()
+    except ValidationError:
+        return HttpResponse("Public verification key unavailable.", status=503, content_type="text/plain")  # nosemgrep: python.django.security.audit.xss.direct-use-of-httpresponse.direct-use-of-httpresponse
+    # Returns static PEM public key bytes with explicit non-HTML content type.
+    response = HttpResponse(pem_text, content_type="application/x-pem-file")  # nosemgrep: python.django.security.audit.xss.direct-use-of-httpresponse.direct-use-of-httpresponse
+    response["Cache-Control"] = "public, max-age=3600"
+    return response
 
 def queue_email(event_key, to_email, subject, body):
     """Queue a password-reset email or notification in OutgoingEmail.
@@ -930,6 +1008,18 @@ def create_user_session(request, user, method="password"):
     return user_session
 
 
+def _safe_post_data(request):
+    """Read request.POST safely so malformed encoding or unreadable bodies return HTTP 400.
+
+    Who can use it: Public POST views before form instantiation.
+    Security: Prevents malformed client byte sequences from causing unhandled 500 errors (G04).
+    """
+    try:
+        return request.POST
+    except (UnreadablePostError, UnicodeDecodeError, ValueError):
+        return None
+
+
 @login_not_required
 @never_cache
 def login_view(request):
@@ -942,7 +1032,15 @@ def login_view(request):
     if request.user.is_authenticated:
         return redirect("kura:home")
 
-    form = LoginForm(request.POST or None)
+    if request.method == "POST":
+        post_data = _safe_post_data(request)
+        if post_data is None:
+            log_security_event(request, "input.invalid", {"form": "LoginForm", "fields": ["__all__"]}, logging.WARNING)
+            messages.error(request, "Invalid email or password.")
+            return render(request, "kura/accounts/login.html", {"form": LoginForm()}, status=400)
+        form = LoginForm(post_data)
+    else:
+        form = LoginForm()
 
     if request.method == "POST":
         if form.is_valid():
@@ -970,6 +1068,14 @@ def login_view(request):
                     {"login_identifier_hash": hash_login_identifier(email), "reason": reason},
                     logging.WARNING,
                 )
+                honeytoken_email = getattr(settings, "KURA_HONEYTOKEN_EMAIL", "").strip().lower()
+                if honeytoken_email and hmac.compare_digest(email, honeytoken_email):
+                    log_security_event(
+                        request,
+                        "security.honeytoken.used",
+                        {"login_identifier_hash": hash_login_identifier(email), "reason": reason},
+                        logging.ERROR,
+                    )
                 messages.error(request, "Invalid email or password.")
                 return render(request, "kura/accounts/login.html", {"form": form}, status=400)
 
@@ -1274,14 +1380,70 @@ def passkey_register_complete_view(request):
     return normalized
 
 
+def _allowed_passkey_origins():
+    """Return allowed scheme+host origin strings for WebAuthn passkey completion."""
+    parsed_site = urllib.parse.urlsplit(settings.SITE_URL)
+    allowed = set()
+    if parsed_site.scheme and parsed_site.netloc:
+        allowed.add(f"{parsed_site.scheme}://{parsed_site.netloc}".lower())
+    if settings.DEBUG:
+        allowed.update(
+            {
+                "https://localhost",
+                "http://localhost",
+                "http://localhost:8000",
+                "http://127.0.0.1:8000",
+                "https://127.0.0.1",
+                "http://testserver",
+                "https://testserver",
+            }
+        )
+    return allowed
+
+
+def _request_origin(request):
+    """Extract scheme://host from Origin, falling back to Referer when Origin is absent."""
+    raw_origin = request.META.get("HTTP_ORIGIN", "").strip()
+    if raw_origin and raw_origin.lower() != "null":
+        parsed = urllib.parse.urlsplit(raw_origin)
+        if parsed.scheme and parsed.netloc:
+            return f"{parsed.scheme}://{parsed.netloc}".lower()
+        return ""
+    raw_referer = request.META.get("HTTP_REFERER", "").strip()
+    if raw_referer:
+        parsed = urllib.parse.urlsplit(raw_referer)
+        if parsed.scheme and parsed.netloc:
+            return f"{parsed.scheme}://{parsed.netloc}".lower()
+    return ""
+
+
+# nosemgrep: python.django.security.audit.csrf-exempt.no-csrf-exempt
 @login_not_required
 @csrf_exempt
 def passkey_auth_complete_view(request):
     """Complete FIDO2 / WebAuthn passkey authentication through django-mfa2.
     Who can use it: Users completing step 2 passkey login.
-    Security: Kept csrf_exempt to match django-mfa2's JS; normalizes None/ERR
-    responses to 400 or 500 JSON without exposing exception text.
+    Security: Kept csrf_exempt to match django-mfa2's JS; enforces POST-only,
+    explicit Origin/Referer matching against SITE_URL, and an active 5-minute
+    pre-MFA password window before calling FIDO2.authenticate_complete (G12).
     """
+    if request.method != "POST":
+        return HttpResponseNotAllowed(["POST"])
+
+    origin = _request_origin(request)
+    if not origin or origin not in _allowed_passkey_origins():
+        log_security_event(request, "access.csrf_failed", {"reason": "passkey_origin"}, logging.WARNING)
+        return JsonResponse({"status": "ERR", "message": "Sign-in failed. Please start again."}, status=403)
+
+    if not request.session.get("pre_mfa_user_id") or not has_valid_pre_mfa_window(request):
+        log_security_event(
+            request,
+            "auth.mfa.failed",
+            {"method": "passkey", "reason": "missing_pre_mfa"},
+            logging.WARNING,
+        )
+        return JsonResponse({"status": "ERR", "message": "Sign-in failed. Please start again."}, status=403)
+
     from mfa import FIDO2
 
     response = FIDO2.authenticate_complete(request)
@@ -1860,8 +2022,8 @@ def password_change_view(request):
                 )
                 PasswordHistory.objects.filter(user=request.user).exclude(id__in=keep_ids).delete()
 
-            # Save new password and update audit timestamps.
-            request.user.set_password(new_password)
+            # Password policy and HIBP check run in PasswordChangeForm.clean() before saving.
+            request.user.set_password(new_password)  # nosemgrep: python.django.security.audit.unvalidated-password.unvalidated-password
             request.user.must_change_password = False
             request.user.password_changed_at = timezone.now()
             request.user.save()
@@ -1964,43 +2126,41 @@ def password_reset_request_view(request):
     cannot be used to find out which accounts exist. Accounts with MFA must also
     give a second-factor code on the confirm page (AUTH-03).
     """
-    form = PasswordResetRequestForm(request.POST or None)
+    if request.method == "POST":
+        post_data = _safe_post_data(request)
+        if post_data is None:
+            log_security_event(
+                request,
+                "input.invalid",
+                {"form": "PasswordResetRequestForm", "fields": ["__all__"]},
+                logging.WARNING,
+            )
+            return render(
+                request,
+                "kura/accounts/password_reset_request.html",
+                {"form": PasswordResetRequestForm()},
+                status=400,
+            )
+        form = PasswordResetRequestForm(post_data)
+    else:
+        form = PasswordResetRequestForm()
 
     if request.method == "POST" and form.is_valid():
         email = form.cleaned_data["email"].strip().lower()
-        user = User.objects.filter(email=email, is_active=True).first()
-
-        # At most 2 reset emails per account every 5 minutes, so nobody can flood someone's inbox.
-        # Extra requests are ignored without telling the visitor.
-        recent_requests = 0
-        if user:
-            recent_requests = PasswordResetToken.objects.filter(
-                user=user, created_at__gte=timezone.now() - timezone.timedelta(minutes=5)
-            ).count()
-
-        # If the user exists, create a single-use token valid for 30 minutes.
-        queued = False
-        if user and recent_requests < 2:
-            raw_token, reset_token = create_reset_token(user)
-
-            # Put the email in the outbox instead of sending it here, so the page answers just as fast whether or not the account exists.
-            # The link uses the fixed SITE_URL, never the Host header the visitor sent.
-            reset_url = settings.SITE_URL + reverse("kura:password_reset_confirm", kwargs={"token": raw_token})
-            queued = queue_email(
-                f"password-reset:{reset_token.id}",
-                user.email,
-                "Kura Password Reset Request",
-                f"Hello,\n\nPlease reset your password using this link:\n{reset_url}\n\n"
-                "This link expires in 30 minutes. If you did not ask for this, ignore this email.",
-            )
-
-        # Record only the generic outcome; never include the reset token or address.
-        reason = "ok"
-        if not user:
-            reason = "unknown_email"
-        elif recent_requests >= 2:
-            reason = "rate_limited"
-        log_security_event(request, "auth.password.reset_requested", {"queued": queued, "reason": reason})
+        # G13: Always execute the exact same single outbox write during the HTTP request so
+        # known and unknown email addresses cannot be distinguished via response timing or query count.
+        OutgoingEmail.objects.create(
+            event_key=f"password-reset-lookup:{secrets.token_hex(16)}",
+            to_email=email,
+            subject="Kura Password Reset Request",
+            body="",
+            status="pending_lookup",
+        )
+        log_security_event(
+            request,
+            "auth.password.reset_requested",
+            {"queued": True, "reason": "pending_lookup"},
+        )
 
         messages.success(
             request, "If an account exists with that email address, password reset instructions have been sent."
@@ -2097,8 +2257,8 @@ def password_reset_confirm_view(request, token):
                 )
                 PasswordHistory.objects.filter(user=user).exclude(id__in=keep_ids).delete()
 
-            # Update password on user account.
-            user.set_password(new_password)
+            # Password policy and HIBP check run in PasswordResetConfirmForm.clean() before saving.
+            user.set_password(new_password)  # nosemgrep: python.django.security.audit.unvalidated-password.unvalidated-password
             user.must_change_password = False
             user.password_changed_at = timezone.now()
             user.save()
@@ -5315,20 +5475,24 @@ def assessment_submit_view(request, attempt_id):
             messages.error(request, "Upload at least one file before submitting.")
             return redirect("kura:assessment_take", attempt_id=attempt.id)
 
-        # Seal the attempt and its integrity hash together, capping the time at the deadline.
+        # Seal the attempt, its SHA-256 hash, and its asymmetric signature together inside atomic().
         attempt.submitted_at = min(timezone.now(), attempt.assessment.due_date)
         attempt.status = AttemptStatus.REQUIRES_MANUAL_GRADING
         attempt.submission_hash = compute_submission_hash(attempt)
+        attempt.submission_signature = sign_payload(build_submission_payload(attempt))
         attempt.save()
 
-        # Email a receipt: when it was submitted, its integrity hash and the SHA-256 of each attached file.
-        # The student can use it as proof later.
+        # Email a receipt: timestamp, integrity hash, asymmetric signature, verification key URL, and file SHA-256s.
+        # The student or an external examiner can verify it independently.
+        receipt_verify_url = f"{settings.SITE_URL.rstrip('/')}{reverse('kura:receipts_public_key')}"
         receipt_lines = [
             "Hello,",
             "",
             f"Kura received your submission for: {attempt.assessment.title}",
             f"Submitted at: {timezone.localtime(attempt.submitted_at).strftime('%d %b %Y, %H:%M:%S')}",
             f"Submission integrity hash (SHA-256): {attempt.submission_hash}",
+            f"Submission signature: {attempt.submission_signature}",
+            f"Verify public key: {receipt_verify_url}",
         ]
         for attempt_file in AttemptFile.objects.filter(attempt=attempt).select_related("file"):
             receipt_lines.append(f"File: {attempt_file.file.original_filename}  SHA-256: {attempt_file.file.sha256_hash}")
@@ -5395,12 +5559,26 @@ def attempt_detail_view(request, attempt_id):
 
     attempt_files = AttemptFile.objects.filter(attempt=attempt).select_related("file")
 
+    signature_valid = None
+    signature_key_version = None
+    submission_hash = getattr(attempt, "submission_hash", None)
+    submission_signature = getattr(attempt, "submission_signature", "")
+    if submission_hash and submission_signature:
+        expected_hash = compute_submission_hash(attempt)
+        signature_key_version = parse_signature_version(submission_signature)
+        signature_valid = expected_hash == submission_hash and verify_payload(
+            build_submission_payload(attempt),
+            submission_signature,
+        )
+
     context = {
         "attempt": attempt,
         "assessment": attempt.assessment,
         "is_staff": is_head or is_staff,
         "attempt_files": attempt_files,
         "released_grade": released_grade,
+        "signature_valid": signature_valid,
+        "signature_key_version": signature_key_version,
     }
     return render(request, "kura/assessments/attempt_detail.html", context)
 
@@ -5663,7 +5841,15 @@ def grade_finalize_view(request, grade_id):
         grade.status = GradeStatus.FINALIZED
         grade.finalized_by = request.user
         grade.finalized_at = timezone.now()
-        grade.save(update_fields=["status", "finalized_by", "finalized_at"])
+        grade.finalization_signature = sign_payload(
+            build_grade_payload(
+                grade,
+                status=GradeStatus.FINALIZED,
+                actor_id=request.user.id,
+                at=grade.finalized_at,
+            )
+        )
+        grade.save(update_fields=["status", "finalized_by", "finalized_at", "finalization_signature"])
 
         GradeHistory.objects.create(
             grade=grade,
@@ -5743,7 +5929,15 @@ def grade_release_view(request, grade_id):
             grade.status = GradeStatus.RELEASED
             grade.released_by = request.user
             grade.released_at = timezone.now()
-            grade.save(update_fields=["status", "released_by", "released_at"])
+            grade.release_signature = sign_payload(
+                build_grade_payload(
+                    grade,
+                    status=GradeStatus.RELEASED,
+                    actor_id=request.user.id,
+                    at=grade.released_at,
+                )
+            )
+            grade.save(update_fields=["status", "released_by", "released_at", "release_signature"])
 
             GradeHistory.objects.create(
                 grade=grade,
@@ -5962,7 +6156,19 @@ def grade_change_request_review_view(request, request_id):
                 grade = Grade.objects.select_for_update().get(id=change_request.grade_id)
                 old_score = grade.score
                 grade.score = change_request.proposed_score
-                grade.save(update_fields=["score"])
+                # Re-sign the released grade decision by the approving head so grade integrity stays verifiable.
+                grade.released_by = request.user
+                grade.released_at = change_request.reviewed_at
+                grade.release_signature = sign_payload(
+                    build_grade_payload(
+                        grade,
+                        status=GradeStatus.RELEASED,
+                        actor_id=request.user.id,
+                        at=grade.released_at,
+                        score=grade.score,
+                    )
+                )
+                grade.save(update_fields=["score", "released_by", "released_at", "release_signature"])
 
                 # Immutable audit log with department head approval.
                 GradeHistory.objects.create(
