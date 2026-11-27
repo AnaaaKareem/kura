@@ -237,7 +237,7 @@ services:
 
   # Runs database migrations as kura_migrator before the web service starts.
   # Uses the same distroless runtime image but runs manage.py migrate directly,
-  # then exits. No entrypoint, no setpriv — Django's manage.py handles the
+  # then exits. No entrypoint and no setpriv; Django's manage.py handles the
   # DATABASE_USER=kura_migrator login via environment.
   kura-migrate:
     build:
@@ -246,6 +246,11 @@ services:
       target: runtime
     image: kura-web:latest
     container_name: kura-migrate
+    # Group 10002 grants read access to certs/internal/migrator.key (root:10002, mode 0440);
+    # the web service runs as 10001:10001 without group 10002 so Gunicorn can never read it.
+    user: "10001:10001"
+    group_add:
+      - "10002"
     read_only: true
     tmpfs:
       - /tmp:size=256M,mode=1777
@@ -469,6 +474,9 @@ services:
       # crowdsecurity/linux adds the base parsers the others depend on.
       # crowdsecurity/sshd bans SSH brute force found in the VM's auth log.
       COLLECTIONS: "crowdsecurity/linux crowdsecurity/sshd crowdsecurity/nginx crowdsecurity/http-cve crowdsecurity/base-http-scenarios"
+      # Skip startup hub downloads and CrowdSec Central API registration in local/lab deployments.
+      NO_HUB_UPGRADE: "true"
+      DISABLE_ONLINE_API: "true"
     volumes:
       - ./docker/crowdsec/acquis.yaml:/etc/crowdsec/acquis.yaml:ro
       - ./docker/crowdsec/profiles.yaml:/etc/crowdsec/profiles.yaml:ro
@@ -952,6 +960,9 @@ networks:
   # lets 172.28.60.10 reach only Gmail SMTP (587) and HaveIBeenPwned (443), plus DNS.
   egress:
     driver: bridge
+    # The host firewall matches this exact interface name (docker/nftables/kura.nft).
+    driver_opts:
+      com.docker.network.bridge.name: kura-egress
     ipam:
       config:
         - subnet: 172.28.60.0/24

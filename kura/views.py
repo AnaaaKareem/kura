@@ -1,3 +1,15 @@
+"""Request handlers and the security helpers they share.
+
+The file starts with shared helpers (breach check, file encryption, upload
+scanning, error and honeypot views, one-time codes and sessions). The views follow
+by feature: sign-in and MFA, dashboard, password change and reset, admin, registrar,
+courses, attendance, assessments, and grades.
+
+Every view is protected by the login gate in settings (views are private unless
+marked with @login_not_required). Each handler then checks the caller's role and
+the exact record it touches before it reads or changes anything.
+"""
+
 import csv
 import base64
 import hashlib
@@ -70,6 +82,8 @@ from .forms import (
     GradeEntryForm,
     GradeReleaseForm,
     LoginForm,
+    AdminMFAResetForm,
+    MFAResetForm,
     MFAVerifyForm,
     ManualAttendanceForm,
     PasswordChangeForm,
@@ -242,7 +256,8 @@ def encrypt_file_content(content_bytes, stored_file_id):
     if not getattr(settings, "VAULT_ENABLED", False):
         return {"content": raw_bytes, "wrapped_key": "", "nonce": b"", "encryption_version": 0}
 
-    # Bind the ciphertext to its file ID so it cannot be swapped between files.
+    # Envelope encryption: a fresh AES-256 key per file encrypts the bytes, and Vault encrypts that key.
+    # The file ID is bound in as authenticated data, so ciphertext cannot be swapped between files.
     data_key = AESGCM.generate_key(bit_length=256)
     nonce = os.urandom(12)
     ciphertext = AESGCM(data_key).encrypt(nonce, raw_bytes, str(stored_file_id).encode("utf-8"))
@@ -360,7 +375,6 @@ def scan_file_for_malware(content_bytes):
 
     clamav_socket = None
     try:
-        # Open a TCP stream socket to the ClamAV daemon.
         clamav_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         clamav_socket.settimeout(scanner_timeout)
         clamav_socket.connect((clamav_host, clamav_port))
@@ -379,7 +393,6 @@ def scan_file_for_malware(content_bytes):
         # Terminate the stream by sending a zero-length integer (0x00000000).
         clamav_socket.sendall(struct.pack("!I", 0))
 
-        # Read the scan result response from ClamAV.
         scanner_response = b""
         while True:
             chunk = clamav_socket.recv(4096)
@@ -398,14 +411,12 @@ def scan_file_for_malware(content_bytes):
         log_security_event(None, "clamav.unavailable", {"error_type": type(error).__name__}, level=logging.ERROR)
         return
     finally:
-        # Always close the socket connection.
         if clamav_socket:
             try:
                 clamav_socket.close()
             except OSError:
                 pass
 
-    # Convert the bytes response to text for inspection.
     scanner_response_text = scanner_response.decode("utf-8", errors="replace").strip("\x00\r\n ")
 
     # If ClamAV rejects the file, the response ends with "FOUND", for example "stream: Eicar-Test-Signature FOUND" or "stream: Heuristics.Encrypted.Zip FOUND".
@@ -544,7 +555,6 @@ def validate_and_save_upload(uploaded_file, user, request=None, log_context=None
             "OpenDocument, CSV, text, Markdown, images (PNG, JPEG, GIF, WebP), MP4, MP3, ZIP."
         )
 
-    # Calculate SHA-256 hash.
     content_sha256 = hashlib.sha256(content_bytes).hexdigest()
 
     # The extension must match the detected type, so a valid PDF named .html cannot be stored and later downloaded under a web-page extension (INP-01).
@@ -617,7 +627,7 @@ def create_download_response(stored_file):
     # Prevent MIME confusion attacks.
     response["X-Content-Type-Options"] = "nosniff"
 
-    # Ensure sensitive materials are not stored in shared caches.
+    # Keep sensitive materials out of shared caches.
     response["Cache-Control"] = "no-store"
 
     return response
@@ -975,7 +985,7 @@ def create_user_session(request, user, method="password"):
     """Create a new tracked UserSession record for an authenticated user.
     Records client IP address, browser user-agent, and the absolute expiry (ACL-07).
     """
-    # Ensure Django has issued a session key and bind session_token_hash to it (W7).
+    # Make sure the session has a key, then bind session_token_hash to it (W7).
     if not request.session.session_key:
         request.session.save()
     token_hash = hash_session_token(request.session.session_key)
@@ -983,13 +993,11 @@ def create_user_session(request, user, method="password"):
     # Read the real visitor's IP address (not the WAF's).
     ip_address = get_client_ip(request)
 
-    # Read the client browser user agent string.
     user_agent = request.META.get("HTTP_USER_AGENT", "")[:255]
 
     # Set absolute session expiry from active SecurityPolicy (ACL-07, O6).
     expires_at = timezone.now() + timezone.timedelta(hours=get_security_policy()["session_absolute_hours"])
 
-    # Save session record to the database.
     user_session = UserSession.objects.create(
         user=user,
         session_token_hash=token_hash,
@@ -1352,7 +1360,7 @@ def passkey_register_complete_view(request):
     Who can use it: Any authenticated user adding a passkey to their own account.
     Security: all the real checks (the FIDO2 challenge kept in the session and
     the authenticator's signature) are done by django-mfa2's own
-    FIDO2.complete_reg, which this view simply calls. Returns 400/500 on ERR
+    FIDO2.complete_reg, which this view calls. Returns 400/500 on ERR
     without leaking raw exception details.
     """
     from mfa import FIDO2
@@ -1621,7 +1629,6 @@ def home_view(request):
     Who can use it: All authenticated users.
     Security: Requires login and active MFA.
     """
-    # Fetch roles assigned to this user to customize the dashboard.
     user_roles = UserRole.objects.filter(user=request.user).select_related("role")
     role_names = [ur.role.name for ur in user_roles]
     # Find the department or departments this user leads for the dashboard card.
@@ -1667,7 +1674,6 @@ def home_view(request):
         "password_changed_at": latest_password.created_at if latest_password else request.user.created_at,
     }
 
-    # Render the role-scoped work cards, counts, and activity records on the dashboard.
     return render(
         request,
         "kura/accounts/home.html",
@@ -2047,7 +2053,6 @@ def password_change_view(request):
             )
         log_security_event(request, "auth.password.changed", {})
 
-        # Notify the user by email that their password was changed.
         queue_email(
             f"password-changed:{request.user.id}:{secrets.token_hex(8)}",
             request.user.email,
@@ -2097,9 +2102,9 @@ def verify_second_factor(user, code):
     return None
 
 
-def create_reset_token(user):
-    """Make a single-use password reset token valid for 30 minutes.
-    Used by both reset methods (email link and authenticator code).
+def create_reset_token(user, lifetime_minutes=30):
+    """Make a single-use password reset token, valid for 30 minutes unless told otherwise.
+    Used by the reset email, account activation and the admin MFA reset.
     Returns (raw_token, token_record). Only the SHA-256 hash is saved.
     """
     raw_token = secrets.token_urlsafe(32)
@@ -2107,7 +2112,7 @@ def create_reset_token(user):
     record = PasswordResetToken.objects.create(
         user=user,
         token_hash=token_hash,
-        expires_at=timezone.now() + timezone.timedelta(minutes=30),
+        expires_at=timezone.now() + timezone.timedelta(minutes=lifetime_minutes),
     )
     log_security_event(
         None,
@@ -2115,6 +2120,65 @@ def create_reset_token(user):
         {"user_id": user.id, "expires_at": record.expires_at.isoformat()},
     )
     return raw_token, record
+
+
+# How long a new account's set-password link, or an admin MFA reset link, stays valid (2 days).
+ACCOUNT_ACTIVATION_MINUTES = 2 * 24 * 60
+
+
+def queue_account_activation_email(new_user, subject, intro):
+    """Email a new or recovering user a single-use link to set their own password.
+
+    Who can use it: Admin and Registrar account creation, and the Admin MFA reset.
+    Security: Only the user's mailbox receives the link, so the Admin or Registrar who
+    created the account never learns a credential. The token is stored as a SHA-256
+    hash, works once and expires after ACCOUNT_ACTIVATION_MINUTES. The link goes to the
+    normal password page, and the user then signs in and must enrol their own MFA.
+    """
+    raw_token, token_record = create_reset_token(new_user, lifetime_minutes=ACCOUNT_ACTIVATION_MINUTES)
+    link = settings.SITE_URL.rstrip("/") + reverse("kura:password_reset_confirm", kwargs={"token": raw_token})
+    hours = ACCOUNT_ACTIVATION_MINUTES // 60
+    queue_email(
+        f"account-activation:{token_record.id}",
+        new_user.email,
+        subject,
+        f"Hello,\n\n{intro}\n\nSet your password here:\n{link}\n\n"
+        f"The link works once and expires in {hours} hours. After you sign in, Kura asks you to set up "
+        "two-step verification on your own device.\n\n"
+        "If you did not expect this email, ignore it and contact an administrator.\n\n"
+        "This is an automatic message from Kura. Please do not reply.",
+    )
+    return token_record
+
+
+def reset_user_mfa(user, keep_session_id=None):
+    """Remove every second factor of one user so they must enrol again.
+
+    Who can use it: mfa_reset_view (the user's own reset) and admin_user_mfa_reset_view.
+    Security: Deletes authenticator devices, recovery codes, passkeys and any
+    remembered-device records (django-mfa2 keeps them all in User_Keys), clears the
+    encrypted seed, and revokes the user's sessions. The next sign-in goes to the
+    mandatory MFA setup page. Returns the counts, never any secret value.
+    """
+    from mfa.models import User_Keys
+
+    with transaction.atomic():
+        authenticators_removed = TOTPDevice.objects.filter(user=user).delete()[0]
+        recovery_removed = StaticDevice.objects.filter(user=user).delete()[0]
+        passkeys_removed = User_Keys.objects.filter(username=user.email).delete()[0]
+        user.mfa_secret = None
+        user.mfa_enabled = False
+        user.save(update_fields=["mfa_secret", "mfa_enabled"])
+        sessions = UserSession.objects.filter(user=user, revoked_at__isnull=True)
+        if keep_session_id:
+            sessions = sessions.exclude(id=keep_session_id)
+        sessions_revoked = sessions.update(revoked_at=timezone.now())
+    return {
+        "authenticators_removed": authenticators_removed,
+        "recovery_rows_removed": recovery_removed,
+        "passkeys_removed": passkeys_removed,
+        "sessions_revoked": sessions_revoked,
+    }
 
 
 @login_not_required
@@ -2263,11 +2327,9 @@ def password_reset_confirm_view(request, token):
             user.password_changed_at = timezone.now()
             user.save()
 
-            # Mark token as consumed.
             reset_record.used_at = timezone.now()
             reset_record.save(update_fields=["used_at"])
 
-            # Revoke all existing sessions for this user.
             sessions_revoked = UserSession.objects.filter(user=user, revoked_at__isnull=True).update(
                 revoked_at=timezone.now()
             )
@@ -2279,7 +2341,6 @@ def password_reset_confirm_view(request, token):
             {"user_id": user.id, "sessions_revoked": sessions_revoked},
         )
 
-        # Notify the user by email that their password was reset.
         queue_email(
             f"password-reset-complete:{user.id}:{secrets.token_hex(8)}",
             user.email,
@@ -2376,7 +2437,6 @@ def mfa_setup_view(request):
     )
     otpauth_url = f"otpauth://totp/{urllib.parse.quote('Kura:' + request.user.email)}?{otpauth_query}"
 
-    # Generate QR code in memory as an SVG data URI.
     qr_img = qrcode.make(otpauth_url, image_factory=qrcode.image.svg.SvgPathImage)
     svg_data = qr_img.to_string().decode("utf-8")
     qr_code_data_uri = f"data:image/svg+xml;utf8,{urllib.parse.quote(svg_data)}"
@@ -2389,7 +2449,6 @@ def mfa_setup_view(request):
             device.confirmed = True
             device.save()
 
-            # Set mfa_enabled on the user model.
             request.user.mfa_enabled = True
             request.user.save(update_fields=["mfa_enabled"])
             log_security_event(request, "auth.mfa.setup_completed", {})
@@ -2400,7 +2459,6 @@ def mfa_setup_view(request):
                 name="recovery",
                 defaults={"confirmed": True},
             )
-            # Remove any previous recovery tokens.
             StaticToken.objects.filter(device=static_device).delete()
 
             # Generate 10 new random 8-character recovery codes.
@@ -2446,6 +2504,142 @@ def mfa_setup_complete_view(request):
         request,
         "kura/accounts/mfa_setup_complete.html",
         {"recovery_codes": recovery_codes},
+    )
+
+
+@login_required
+@never_cache
+def mfa_reset_view(request):
+    """Let a signed-in user remove their own two-step verification and enrol again.
+    Who can use it: Any authenticated user whose MFA is enabled, for their own account only.
+    Security: Needs the current password (checked through authenticate, so django-axes
+    counts wrong guesses) and a current authenticator or recovery code. On success every
+    factor is deleted, the user's other sessions are revoked and a notice is emailed; the
+    middleware then forces MFA setup. POST with CSRF, rate-limited by RateLimitMiddleware.
+    Users who lost their device must ask an Admin (admin_user_mfa_reset_view).
+    """
+    if not request.user.mfa_enabled:
+        return redirect("kura:mfa_setup")
+
+    form = MFAResetForm(request.POST or None)
+    if request.method == "POST" and form.is_valid():
+        user = request.user
+        password_ok = (
+            authenticate(request, username=user.email, password=form.cleaned_data["password"]) is not None
+        )
+        # Check the code only after the password, so a wrong password never spends a recovery code.
+        method = verify_second_factor(user, form.cleaned_data["code"].strip()) if password_ok else None
+        if not method:
+            log_security_event(request, "auth.mfa.reset_failed", {"mode": "self"}, level=logging.WARNING)
+            messages.error(request, "Your password or security code was not correct.")
+            return render(request, "kura/accounts/mfa_reset.html", {"form": form}, status=400)
+
+        result = reset_user_mfa(user, keep_session_id=request.session.get("user_session_id"))
+        request.session.pop("mfa_reauth_at", None)
+        log_security_event(
+            request,
+            "auth.mfa.reset",
+            {"mode": "self", "target_user_id": user.id, "method": method, **result},
+            level=logging.WARNING,
+        )
+        queue_email(
+            f"mfa-reset-notice:{user.id}:{secrets.token_hex(8)}",
+            user.email,
+            "Your Kura two-step verification was reset",
+            "Hello,\n\nYou reset two-step verification on your Kura account and must set it up again.\n"
+            "If this was not you, contact an administrator now.\n\n"
+            "This is an automatic message from Kura. Please do not reply.",
+        )
+        messages.success(request, "Two-step verification was reset. Set it up again now.")
+        return redirect("kura:mfa_setup")
+
+    if request.method == "POST":
+        log_invalid_form(request, form)
+    return render(
+        request,
+        "kura/accounts/mfa_reset.html",
+        {"form": form},
+        status=400 if request.method == "POST" else 200,
+    )
+
+
+@login_required
+@never_cache
+def admin_user_mfa_reset_view(request, user_id):
+    """Let an Admin reset another user's two-step verification after a lost device.
+    Who can use it: System administrators, for any account except their own.
+    Security: Admin role, the Admin's own current password, a fresh second factor of
+    the Admin (step-up) and a written reason are all required. The reset deletes the
+    user's factors and recovery codes, revokes their sessions and passkeys, replaces
+    their password with a random one and emails them a single-use link to choose a new
+    one. The Admin never sees a code, seed or link. An Admin cannot reset themselves, so
+    resetting another Admin needs a second Admin. Rate-limited and written to the
+    security log with actor, target, reason and IP.
+    """
+    if not has_role(request.user, "Admin"):
+        raise PermissionDenied
+
+    target_user = get_object_or_404(User, id=user_id)
+    if target_user.id == request.user.id:
+        log_security_event(request, "admin.mfa.reset_denied", {"reason": "self"}, level=logging.WARNING)
+        messages.error(request, "You cannot reset your own two-step verification here. Ask another administrator.")
+        return redirect("kura:admin_users")
+
+    # The Admin's own MFA must be enabled and freshly confirmed before this runs.
+    reauth_url = reverse("kura:admin_user_mfa_reset", kwargs={"user_id": target_user.id})
+    form = AdminMFAResetForm(request.POST or None)
+    if request.method == "POST":
+        if not request.user.mfa_enabled or not has_fresh_second_factor(request):
+            return redirect_to_reauth(request, reauth_url)
+        if form.is_valid():
+            password_ok = (
+                authenticate(request, username=request.user.email, password=form.cleaned_data["password"])
+                is not None
+            )
+            if not password_ok:
+                log_security_event(
+                    request,
+                    "admin.mfa.reset_failed",
+                    {"target_user_id": target_user.id, "reason": "password"},
+                    level=logging.WARNING,
+                )
+                form.add_error("password", "Your password is not correct.")
+            else:
+                reason = " ".join(form.cleaned_data["reason"].split())[:300]
+                with transaction.atomic():
+                    result = reset_user_mfa(target_user)
+                    # The old password stops working, so only the person who owns the mailbox can sign in again.
+                    target_user.set_password(secrets.token_urlsafe(32))  # nosemgrep: python.django.security.audit.unvalidated-password.unvalidated-password
+                    target_user.must_change_password = True
+                    target_user.save(update_fields=["password", "must_change_password"])
+                    PasswordResetToken.objects.filter(user=target_user, used_at__isnull=True).update(
+                        used_at=timezone.now()
+                    )
+                queue_account_activation_email(
+                    target_user,
+                    "Your Kura two-step verification was reset",
+                    "An administrator reset two-step verification on your Kura account. "
+                    "Your old password no longer works.",
+                )
+                log_security_event(
+                    request,
+                    "admin.mfa.reset",
+                    {"target_user_id": target_user.id, "reason": reason, **result},
+                    level=logging.WARNING,
+                )
+                messages.success(
+                    request,
+                    f"Two-step verification was reset for {target_user.email}. They were emailed a link to choose a new password and set it up again.",
+                )
+                return redirect("kura:admin_users")
+        else:
+            log_invalid_form(request, form)
+
+    return render(
+        request,
+        "kura/accounts/admin_user_mfa_reset.html",
+        {"form": form, "target_user": target_user},
+        status=400 if request.method == "POST" else 200,
     )
 
 
@@ -2927,7 +3121,6 @@ def staff_list_view(request):
     if not has_role(request.user, "Admin"):
         raise PermissionDenied
 
-    # Load staff accounts and profiles.
     staff_members = StaffProfile.objects.select_related("user", "department").order_by("-created_at")
     # Apply only validated filters to the administrator's staff list.
     filter_form = AdminStaffFilterForm(request.GET or None)
@@ -2968,7 +3161,6 @@ def staff_list_view(request):
     for staff_member in page_staff:
         staff_member.head_department_names = head_department_names.get(staff_member.user_id, [])
 
-    temp_account = request.session.pop("new_account_temp_password", None)
     return render(
         request,
         "kura/accounts/staff_list.html",
@@ -2976,7 +3168,6 @@ def staff_list_view(request):
             "staff_members": page_staff,
             "page_obj": page_obj,
             "pagination_query": pagination_query,
-            "temp_account": temp_account,
             "now": timezone.now(),
             "filter_form": filter_form,
         },
@@ -3028,23 +3219,17 @@ def admin_users_view(request):
 
 @login_required
 def staff_create_view(request):
-    """Create a new staff account and profile with an auto-generated temporary password.
+    """Create a new staff account and profile, then email the user a set-password link.
     Who can use it: System administrators.
-    Security: Restricted to Admin role; enforces must_change_password=True on first login.
+    Security: Restricted to Admin role. The Admin never sees a password: the account
+    starts with a random one nobody knows, and the user sets their own through a
+    single-use emailed link, then enrols their own MFA at first sign-in.
     """
     # Check administrator permission.
     if not has_role(request.user, "Admin"):
         raise PermissionDenied
 
     form = StaffCreateForm(request.POST or None)
-
-    # Check the generated temporary password before creating the account.
-    if request.method == "POST" and form.is_valid():
-        temporary_password = secrets.token_urlsafe(12)
-        try:
-            check_breached_password(temporary_password)
-        except ValidationError as error:
-            form.add_error(None, error)
 
     if request.method == "POST" and form.is_valid():
         email = form.cleaned_data["email"].strip().lower()
@@ -3059,14 +3244,14 @@ def staff_create_view(request):
             # Create user account requiring password rotation on first login.
             new_user = User.objects.create_user(
                 email=email,
-                password=temporary_password,
+                # Nobody ever sees this random password. The user sets their own through the emailed link.
+                password=secrets.token_urlsafe(32),
                 first_name=first_name,
                 last_name=last_name,
                 must_change_password=True,
                 mfa_enabled=False,
             )
 
-            # Create staff employment profile.
             StaffProfile.objects.create(
                 user=new_user,
                 department=department,
@@ -3083,9 +3268,13 @@ def staff_create_view(request):
         role_names = list(UserRole.objects.filter(user=new_user).values_list("role__name", flat=True))
         log_security_event(request, "admin.user.created", {"target_user_id": new_user.id, "roles": role_names})
 
-        # Keep the temporary password out of flash messages; show it once from the session.
-        request.session["new_account_temp_password"] = {"email": email, "password": temporary_password}
-        messages.success(request, f"Staff account created for {email}.")
+        # The new user gets a single-use set-password link by email, so the Admin never learns a credential.
+        queue_account_activation_email(
+            new_user,
+            "Set up your Kura account",
+            "An administrator created a Kura staff account for you.",
+        )
+        messages.success(request, f"Staff account created for {email}. A set-password link was emailed to them.")
         return redirect("kura:staff_list")
 
     # Log the rejected fields without the typed email, name or title (LOG-03).
@@ -3356,25 +3545,24 @@ def user_roles_view(request, user_id):
         action = form.cleaned_data["action"]
         target_role = form.cleaned_data["role_id"]
 
-        # Get existing assigned role names for target user.
         existing_roles = list(UserRole.objects.filter(user=target_user).values_list("role__name", flat=True))
         added_roles = []
         removed_roles = []
 
         if action == "assign":
-            # Separation of duty: Admin cannot be combined with academic/grading/student roles (W9).
-            admin_incompatible_roles = ("Instructor", "Teaching assistant", "Department head", "Student")
+            # Separation of duty: Admin cannot be combined with academic, grading, student or Registrar roles (W9).
+            admin_incompatible_roles = ("Instructor", "Teaching assistant", "Department head", "Student", "Registrar")
             if target_role.name == "Admin" and any(r in admin_incompatible_roles for r in existing_roles):
                 messages.error(
                     request,
-                    "Separation of duty: Administrators cannot hold academic, grading, or student roles.",
+                    "Separation of duty: Administrators cannot hold academic, grading, student, or registrar roles.",
                 )
                 return redirect("kura:user_roles", user_id=target_user.id)
 
             if target_role.name in admin_incompatible_roles and "Admin" in existing_roles:
                 messages.error(
                     request,
-                    "Separation of duty: Administrators cannot hold academic, grading, or student roles.",
+                    "Separation of duty: Administrators cannot hold academic, grading, student, or registrar roles.",
                 )
                 return redirect("kura:user_roles", user_id=target_user.id)
 
@@ -3416,7 +3604,6 @@ def user_roles_view(request, user_id):
             )
         return redirect("kura:user_roles", user_id=target_user.id)
 
-    # Load currently assigned roles and unassigned roles.
     assigned_roles = UserRole.objects.filter(user=target_user).select_related("role", "assigned_by")
     assigned_ids = [ur.role_id for ur in assigned_roles]
     available_roles = Role.objects.exclude(id__in=assigned_ids)
@@ -3437,23 +3624,16 @@ def user_roles_view(request, user_id):
 
 @login_required
 def student_create_view(request):
-    """Create a new student account and profile with an auto-generated temporary password.
+    """Create a new student account and profile, then email the student a set-password link.
     Who can use it: Academic registrar.
-    Security: Restricted to Registrar role; assigns Student role automatically.
+    Security: Restricted to Registrar role; assigns Student role automatically. The
+    Registrar never sees a password, because the student sets one through a single-use link.
     """
     # Check registrar permission.
     if not has_role(request.user, "Registrar"):
         raise PermissionDenied
 
     form = StudentCreateForm(request.POST or None)
-
-    # Check the generated temporary password before creating the account.
-    if request.method == "POST" and form.is_valid():
-        temporary_password = secrets.token_urlsafe(12)
-        try:
-            check_breached_password(temporary_password)
-        except ValidationError as error:
-            form.add_error(None, error)
 
     if request.method == "POST" and form.is_valid():
         email = form.cleaned_data["email"].strip().lower()
@@ -3464,17 +3644,16 @@ def student_create_view(request):
         matriculation_year = form.cleaned_data["matriculation_year"]
 
         with transaction.atomic():
-            # Create student user account.
             new_user = User.objects.create_user(
                 email=email,
-                password=temporary_password,
+                # Nobody ever sees this random password. The user sets their own through the emailed link.
+                password=secrets.token_urlsafe(32),
                 first_name=first_name,
                 last_name=last_name,
                 must_change_password=True,
                 mfa_enabled=False,
             )
 
-            # Create student academic profile.
             StudentProfile.objects.create(
                 user=new_user,
                 department=department,
@@ -3482,7 +3661,6 @@ def student_create_view(request):
                 matriculation_year=matriculation_year,
             )
 
-            # Assign Student system role.
             student_role, _ = Role.objects.get_or_create(name="Student")
             UserRole.objects.get_or_create(
                 user=new_user,
@@ -3497,9 +3675,13 @@ def student_create_view(request):
             {"target_user_id": new_user.id, "roles": ["Student"]},
         )
 
-        # Keep the temporary password out of flash messages; show it once from the session.
-        request.session["new_account_temp_password"] = {"email": email, "password": temporary_password}
-        messages.success(request, f"Student account created for {email}.")
+        # The new student gets a single-use set-password link by email, so the Registrar never learns a credential.
+        queue_account_activation_email(
+            new_user,
+            "Set up your Kura account",
+            "The registrar created a Kura student account for you.",
+        )
+        messages.success(request, f"Student account created for {email}. A set-password link was emailed to them.")
         return redirect("kura:enrollment_list")
 
     if request.method == "POST":
@@ -3620,7 +3802,6 @@ def enrollment_list_view(request):
         if form.cleaned_data["year"]:
             enrollments = enrollments.filter(course__academic_year=form.cleaned_data["year"])
     page_obj, pagination_query = paginate_queryset(request, enrollments, per_page=25)
-    temp_account = request.session.pop("new_account_temp_password", None)
     return render(
         request,
         "kura/accounts/enrollment_list.html",
@@ -3628,7 +3809,6 @@ def enrollment_list_view(request):
             "enrollments": page_obj.object_list,
             "page_obj": page_obj,
             "pagination_query": pagination_query,
-            "temp_account": temp_account,
             "filter_form": form,
         },
     )
@@ -3712,7 +3892,6 @@ def enrollment_drop_view(request, enrollment_id):
 
     enrollment = get_object_or_404(Enrollment, id=enrollment_id)
 
-    # Set status to dropped and record dropping registrar.
     enrollment.status = EnrollmentStatus.DROPPED
     enrollment.dropped_by = request.user
     enrollment.dropped_at = timezone.now()
@@ -3956,7 +4135,6 @@ def course_detail_view(request, course_id):
         course_files = course_files.filter(is_visible=True)
     assessments = Assessment.objects.filter(course=course).order_by("due_date")
 
-    # Load course staff assignments.
     staff_assignments = CourseStaff.objects.filter(course=course).select_related("user")
 
     # Check instructor authority to assign TAs (lead and co-instructors) and manage schedules/assessments.
@@ -4557,7 +4735,6 @@ def attendance_session_detail_view(request, session_id):
     # Check if session is still unexpired and active.
     is_live = session.is_active and session.expires_at > timezone.now()
 
-    # Retrieve temporary raw passcode from staff session if available.
     passcode = None
     if is_live:
         passcode = request.session.get(f"session_passcode_{session.id}")
@@ -4572,7 +4749,6 @@ def attendance_session_detail_view(request, session_id):
         svg_data = qr_img.to_string().decode("utf-8")
         qr_code_data_uri = f"data:image/svg+xml;utf8,{urllib.parse.quote(svg_data)}"
 
-    # Load recorded attendance entries.
     records = (
         AttendanceRecord.objects.filter(session=session)
         .select_related("student", "recorded_by")
@@ -4648,7 +4824,6 @@ def student_checkin_view(request, session_id):
     if not student_can_see_course(request.user, course):
         raise PermissionDenied
 
-    # Check if passcode was provided in QR code URL query parameter.
     qr_code_param = request.GET.get("code")
     checkin_method = AttendanceMethod.QR_CODE if qr_code_param else AttendanceMethod.PASSCODE
 
@@ -5058,7 +5233,7 @@ def assessment_delete_view(request, assessment_id):
     if not DeleteConfirmationForm(request.POST).is_valid():
         messages.error(request, "Confirm assessment deletion first.")
         return redirect("kura:assessment_detail", assessment_id=assessment.id)
-    # Share the start-attempt lock to ensure attempts cannot be deleted by a race.
+    # Share the start-attempt lock so a delete cannot race a new attempt.
     with transaction.atomic():
         assessment = Assessment.objects.select_for_update().get(id=assessment.id)
         if AssessmentAttempt.objects.filter(assessment=assessment).exists():
@@ -5121,7 +5296,6 @@ def assessment_detail_view(request, assessment_id):
         user_attempts_count = attempts.count()
         can_start_attempt = is_open and (user_attempts_count < assessment.max_attempts)
 
-    # Load attached files.
     attached_files = AssessmentFile.objects.filter(assessment=assessment).select_related("file")
     file_upload_form = AssessmentFileUploadForm()
 
@@ -5518,7 +5692,7 @@ def assessment_submit_view(request, attempt_id):
 def attempt_detail_view(request, attempt_id):
     """Show a submission with its files, integrity hash and (once released) grade.
     Who can use it: The attempting student, Course staff, Department Heads.
-    Security: IDOR protection ensures students cannot inspect other students' attempts.
+    Security: IDOR guard, so students cannot inspect other students' attempts.
     """
     # Admins and Registrars cannot access instructional content or grades.
     if not can_access_learning_records(request.user):
@@ -5753,7 +5927,6 @@ def grade_entry_view(request, attempt_id):
                 },
             )
 
-            # Record change in immutable grade history.
             GradeHistory.objects.create(
                 grade=grade,
                 old_score=old_score,
@@ -6042,7 +6215,6 @@ def grade_change_request_create_view(request, grade_id):
         messages.error(request, "Grade change requests only apply to already released grades.")
         return redirect("kura:course_grades", course_id=course.id)
 
-    # Check for existing pending request.
     if GradeChangeRequest.objects.filter(grade=grade, status=ChangeRequestStatus.PENDING).exists():
         messages.warning(request, "A pending change request already exists for this grade.")
         return redirect("kura:course_grades", course_id=course.id)
@@ -6170,7 +6342,6 @@ def grade_change_request_review_view(request, request_id):
                 )
                 grade.save(update_fields=["score", "released_by", "released_at", "release_signature"])
 
-                # Immutable audit log with department head approval.
                 GradeHistory.objects.create(
                     grade=grade,
                     old_score=old_score,
