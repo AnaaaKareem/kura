@@ -179,7 +179,7 @@ class GmailEmailSettingsTests(TestCase):
             self.skipTest("DEBUG is False; SMTP backend is in use")
 
 
-def make_user(role_name, email=None, password="ValidPassword123!", **extra_fields):
+def make_user(role_name, email=None, password="ValidPassword123!", **extra_fields):  # nosemgrep: python.lang.security.audit.hardcoded-password-default-argument.hardcoded-password-default-argument
     """Test helper function to create a user and assign them a specific system role."""
     # Generate unique test email if one was not provided.
     if not email:
@@ -682,7 +682,7 @@ class DemoDataSeedCommandTests(TestCase):
     def test_reseeding_preserves_existing_password_and_mfa_devices(self):
         # Re-running the demo command must not reset a user's chosen password or MFA.
         demo_user = make_user("Admin", email="admin@kura.edu", mfa_enabled=True)
-        demo_user.set_password("ChosenDemoPassword987!")
+        demo_user.set_password("ChosenDemoPassword987!")  # nosemgrep: python.django.security.audit.unvalidated-password.unvalidated-password
         demo_user.save()
         device = TOTPDevice.objects.create(user=demo_user, name="default", confirmed=True)
         recovery_device = StaticDevice.objects.create(user=demo_user, name="recovery", confirmed=True)
@@ -732,9 +732,10 @@ class PasswordResetTests(TestCase):
         self.assertTrue(self.user.check_password("OriginalPassword123!"))
 
     def test_request_always_emails_a_link(self):
-        # AUTH-03: the request page no longer skips the email step; it only creates a token and sends the generic message.
+        # G13: request enqueues a deferred lookup so known/unknown responses execute equal work; cron resolves tokens.
         response = self.client.post(reverse("kura:password_reset_request"), {"email": self.user.email})
         self.assertRedirects(response, reverse("kura:login"))
+        call_command("send_queued_emails", stdout=StringIO())
         self.assertEqual(PasswordResetToken.objects.filter(user=self.user).count(), 1)
 
     def test_mfa_account_needs_code_on_confirm_page(self):
@@ -1120,15 +1121,14 @@ class AdminStaffAccountsTests(TestCase):
         self.assertTrue(created_user.must_change_password)
         self.assertTrue(StaffProfile.objects.filter(user=created_user).exists())
 
-    @patch("kura.views.check_breached_password", side_effect=ValidationError("Breached password"))
-    def test_breached_temporary_password_does_not_create_staff(self, check):
+    def test_staff_creation_with_missing_fields_creates_nothing(self):
+        # The account password is random and never shown, so only the form fields can block creation.
         login_with_session(self.client, self.admin)
         response = self.client.post(reverse("kura:staff_create"), {
-            "email": "blocked.staff@example.com", "department": self.department.id, "staff_title": "Instructor",
+            "department": self.department.id, "staff_title": "Instructor",
         })
         self.assertEqual(response.status_code, 400)
-        check.assert_called_once()
-        self.assertFalse(User.objects.filter(email="blocked.staff@example.com").exists())
+        self.assertFalse(StaffProfile.objects.filter(department=self.department).exists())
 
     def test_new_staff_account_gets_the_role_named_by_its_title(self):
         # The chosen title becomes the first role, recorded with the Admin who assigned it.
@@ -1721,14 +1721,12 @@ class AttendanceHistoryTests(TestCase):
             is_active=True,
         )
 
-        # Create attendance record for Student A.
         self.rec_a = AttendanceRecord.objects.create(
             session=self.session,
             student=self.student_a,
             status=AttendanceStatus.PRESENT,
             method=AttendanceMethod.PASSCODE,
         )
-        # Create attendance record for Student B.
         self.rec_b = AttendanceRecord.objects.create(
             session=self.session,
             student=self.student_b,

@@ -1,8 +1,18 @@
+"""Forms that validate every piece of user input before a view uses it.
+
+Forms limit which fields a request may set, check formats and ranges, and apply
+the password and email rules. Views must read values from cleaned_data, never
+from request.POST, and must log rejected fields by name only, never by value.
+"""
+
+import logging
+
 from django import forms
 from django.contrib.auth import authenticate
 from django.contrib.auth.hashers import check_password
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
+from .logging_utils import log_security_event
 from .models import (
     AcademicLevel,
     Assessment,
@@ -24,6 +34,55 @@ from .models import (
     User,
     get_security_policy,
 )
+from .text_safety import has_mixed_scripts, normalize_email, normalize_text
+
+
+class SafeTextMixin:
+    """Normalize and validate Unicode text/email inputs before field validators run (G08).
+
+    Who can use it: All non-password text/email forms in kura/forms.py.
+    Security: Applies NFKC normalization, blocks bidi/control characters, requires ASCII
+    for EmailField, and logs mixed-script tokens without modifying PasswordInput values.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        for field_name, field in self.fields.items():
+            if isinstance(field.widget, forms.PasswordInput):
+                continue
+            if isinstance(field, forms.EmailField):
+                orig_to_python = field.to_python
+
+                def _safe_email_to_python(value, _orig=orig_to_python):
+                    coerced = _orig(value)
+                    return normalize_email(coerced)
+
+                field.to_python = _safe_email_to_python
+            elif isinstance(field, forms.CharField):
+                orig_to_python = field.to_python
+                is_multiline = isinstance(field.widget, forms.Textarea)
+
+                def _safe_text_to_python(
+                    value,
+                    _orig=orig_to_python,
+                    _multiline=is_multiline,
+                    _fname=field_name,
+                    _form_cls=self.__class__.__name__,
+                ):
+                    coerced = _orig(value)
+                    if not coerced:
+                        return coerced
+                    normalized = normalize_text(coerced, multiline=_multiline)
+                    if has_mixed_scripts(normalized):
+                        log_security_event(
+                            None,
+                            "input.mixed_script",
+                            {"field": _fname, "form": _form_cls},
+                            level=logging.INFO,
+                        )
+                    return normalized
+
+                field.to_python = _safe_text_to_python
 
 
 def password_was_used_recently(user, raw_password):
@@ -58,7 +117,7 @@ class AdminCourseFilterForm(forms.Form):
     published = forms.ChoiceField(choices=[("", "All statuses"), ("yes", "Published"), ("no", "Draft")], required=False)
 
 
-class AdminStaffFilterForm(forms.Form):
+class AdminStaffFilterForm(SafeTextMixin, forms.Form):
     """Validate administrator staff account filters."""
 
     q = forms.CharField(required=False, max_length=150, label="Name or email")
@@ -80,7 +139,7 @@ class AdminStaffFilterForm(forms.Form):
     )
 
 
-class AdminUserFilterForm(forms.Form):
+class AdminUserFilterForm(SafeTextMixin, forms.Form):
     """Validate administrator all-account directory filters (no grade data)."""
 
     q = forms.CharField(required=False, max_length=150, label="Name or email")
@@ -102,7 +161,7 @@ class AdminUserFilterForm(forms.Form):
     )
 
 
-class AdminSessionFilterForm(forms.Form):
+class AdminSessionFilterForm(SafeTextMixin, forms.Form):
     """Validate the search and filters for the administrator's session list."""
 
     # Limit the inputs used to search session records.
@@ -150,12 +209,11 @@ class UserRoleChangeForm(forms.Form):
     role_id = forms.ModelChoiceField(queryset=Role.objects.all())
 
 
-class LoginForm(forms.Form):
+class LoginForm(SafeTextMixin, forms.Form):
     """
     Form for user authentication with email and password.
     """
 
-    # Email address of the user attempting to log in.
     email = forms.EmailField(
         label="Email address",
         widget=forms.EmailInput(
@@ -167,7 +225,6 @@ class LoginForm(forms.Form):
         ),
     )
 
-    # Password for authentication.
     password = forms.CharField(
         label="Password",
         widget=forms.PasswordInput(
@@ -186,7 +243,6 @@ class PasswordChangeForm(forms.Form):
     Enforces minimum length of 12 characters and breach checks.
     """
 
-    # Current account password to confirm identity.
     old_password = forms.CharField(
         label="Current password",
         widget=forms.PasswordInput(
@@ -197,7 +253,6 @@ class PasswordChangeForm(forms.Form):
         ),
     )
 
-    # New password to replace the current one.
     new_password = forms.CharField(
         label="New password",
         widget=forms.PasswordInput(
@@ -208,7 +263,6 @@ class PasswordChangeForm(forms.Form):
         ),
     )
 
-    # Confirmation entry to prevent typing mistakes.
     confirm_password = forms.CharField(
         label="Confirm new password",
         widget=forms.PasswordInput(
@@ -249,7 +303,6 @@ class PasswordChangeForm(forms.Form):
         new_password = cleaned_data.get("new_password")
         confirm_password = cleaned_data.get("confirm_password")
 
-        # Make sure both password fields match.
         if new_password and confirm_password and new_password != confirm_password:
             self.add_error("confirm_password", "The two password fields did not match.")
 
@@ -267,13 +320,12 @@ class PasswordChangeForm(forms.Form):
         return cleaned_data
 
 
-class PasswordResetRequestForm(forms.Form):
+class PasswordResetRequestForm(SafeTextMixin, forms.Form):
     """
     Form to start a password reset. Kura always emails a reset link (AUTH-03);
     users with MFA must also enter a second-factor code after opening it.
     """
 
-    # Email address associated with the account.
     email = forms.EmailField(
         label="Email address",
         widget=forms.EmailInput(
@@ -306,7 +358,6 @@ class PasswordResetConfirmForm(forms.Form):
         ),
     )
 
-    # New password meeting security requirements.
     new_password = forms.CharField(
         label="New password",
         widget=forms.PasswordInput(
@@ -317,7 +368,6 @@ class PasswordResetConfirmForm(forms.Form):
         ),
     )
 
-    # Confirmation to prevent typos.
     confirm_password = forms.CharField(
         label="Confirm new password",
         widget=forms.PasswordInput(
@@ -339,7 +389,6 @@ class PasswordResetConfirmForm(forms.Form):
         new_password = cleaned_data.get("new_password")
         confirm_password = cleaned_data.get("confirm_password")
 
-        # Check matching fields.
         if new_password and confirm_password and new_password != confirm_password:
             self.add_error("confirm_password", "The two password fields did not match.")
 
@@ -375,7 +424,39 @@ class MFAVerifyForm(forms.Form):
     )
 
 
-class DepartmentForm(forms.ModelForm):
+class MFAResetForm(MFAVerifyForm):
+    """
+    Form for resetting your own two-step verification: current password plus a current code.
+    """
+
+    field_order = ["password", "code"]
+
+    password = forms.CharField(
+        label="Current password",
+        widget=forms.PasswordInput(attrs={"class": "form-control", "autocomplete": "current-password"}),
+    )
+
+
+class AdminMFAResetForm(SafeTextMixin, forms.Form):
+    """
+    Form for an Admin resetting another user's two-step verification: their own password and a reason.
+    """
+
+    password = forms.CharField(
+        label="Your password",
+        widget=forms.PasswordInput(attrs={"class": "form-control", "autocomplete": "current-password"}),
+    )
+    # The reason is kept in the security log, so it must be written and bounded.
+    reason = forms.CharField(
+        label="Reason",
+        min_length=10,
+        max_length=300,
+        help_text="Say why, for example that the user lost their phone. This is saved in the security log.",
+        widget=forms.Textarea(attrs={"class": "form-control", "rows": 3}),
+    )
+
+
+class DepartmentForm(SafeTextMixin, forms.ModelForm):
     """Validate the department code, name, and optional Department Head (M11)."""
 
     class Meta:
@@ -429,7 +510,7 @@ class DepartmentHeadAssignForm(forms.Form):
         )
 
 
-class BuildingForm(forms.ModelForm):
+class BuildingForm(SafeTextMixin, forms.ModelForm):
     """Validate a building name."""
 
     class Meta:
@@ -437,7 +518,7 @@ class BuildingForm(forms.ModelForm):
         fields = ["name"]
 
 
-class RoomForm(forms.ModelForm):
+class RoomForm(SafeTextMixin, forms.ModelForm):
     """Validate a room and its building."""
 
     class Meta:
@@ -445,7 +526,7 @@ class RoomForm(forms.ModelForm):
         fields = ["building", "name"]
 
 
-class StaffCreateForm(forms.Form):
+class StaffCreateForm(SafeTextMixin, forms.Form):
     """
     Form used by administrators to provision a new staff account.
     Creates a User record and an associated StaffProfile.
@@ -513,14 +594,13 @@ class StaffCreateForm(forms.Form):
 
     def clean_email(self):
         """Normalize a new staff member's email and reject duplicates."""
-        # Ensure email is unique across the system.
         email = self.cleaned_data.get("email", "").strip().lower()
         if User.objects.filter(email=email).exists():
             raise forms.ValidationError("An account with this email already exists.")
         return email
 
 
-class StudentCreateForm(forms.Form):
+class StudentCreateForm(SafeTextMixin, forms.Form):
     """
     Form used by the registrar to provision a new student account.
     Creates a User record and an associated StudentProfile.
@@ -576,14 +656,13 @@ class StudentCreateForm(forms.Form):
 
     def clean_email(self):
         """Normalize a new student's email and reject duplicates."""
-        # Ensure student email is unique.
         email = self.cleaned_data.get("email", "").strip().lower()
         if User.objects.filter(email=email).exists():
             raise forms.ValidationError("An account with this email already exists.")
         return email
 
 
-class StudentFilterForm(forms.Form):
+class StudentFilterForm(SafeTextMixin, forms.Form):
     """Validate search and filters for the registrar's student list."""
 
     q = forms.CharField(required=False, max_length=150, label="Student ID, name or email")
@@ -628,7 +707,7 @@ class EnrollmentForm(forms.Form):
     )
 
 
-class AdminCourseForm(forms.ModelForm):
+class AdminCourseForm(SafeTextMixin, forms.ModelForm):
     """Validate the course details an administrator may create or edit."""
 
     # Only these course fields can be changed by the administrator's form.
@@ -650,7 +729,7 @@ class AdminCourseForm(forms.ModelForm):
         return self.cleaned_data["code"].strip().upper()
 
 
-class CourseCreateForm(forms.Form):
+class CourseCreateForm(SafeTextMixin, forms.Form):
     """
     Form for Department Heads to create a new course within one of their departments (P13).
     """
@@ -729,7 +808,7 @@ class CourseCreateForm(forms.Form):
             self._head_departments = Department.objects.none()
 
     def clean_department(self):
-        """Ensure the selected department is headed by the requesting Department Head."""
+        """Require the selected department to be headed by the requesting Department Head."""
         dept = self.cleaned_data.get("department")
         if dept is None and self._head_departments.count() == 1:
             return self._head_departments.first()
@@ -739,7 +818,6 @@ class CourseCreateForm(forms.Form):
 
     def clean_code(self):
         """Normalize a new course code and check that it is not already in use."""
-        # Enforce unique course code.
         code = self.cleaned_data.get("code", "").strip().upper()
         if Course.objects.filter(code=code).exists():
             raise forms.ValidationError("A course with this code already exists.")
@@ -815,7 +893,7 @@ class DeleteConfirmationForm(forms.Form):
     confirm = forms.BooleanField(required=True)
 
 
-class ScheduleForm(forms.Form):
+class ScheduleForm(SafeTextMixin, forms.Form):
     """
     Form for course instructors to define recurring class timetables.
     Enforces that class end time must be after start time.
@@ -883,7 +961,7 @@ class ScheduleForm(forms.Form):
         return cleaned_data
 
 
-class AttendanceSessionStartForm(forms.Form):
+class AttendanceSessionStartForm(SafeTextMixin, forms.Form):
     """
     Form for instructors and TAs to launch a live attendance roll session.
     """
@@ -908,7 +986,7 @@ class AttendanceSessionStartForm(forms.Form):
     )
 
 
-class StudentCheckinForm(forms.Form):
+class StudentCheckinForm(SafeTextMixin, forms.Form):
     """
     Form for students to submit a 6-character check-in passcode.
     """
@@ -926,7 +1004,7 @@ class StudentCheckinForm(forms.Form):
     )
 
 
-class ManualAttendanceForm(forms.Form):
+class ManualAttendanceForm(SafeTextMixin, forms.Form):
     """
     Form for staff to manually override or record attendance with a required reason.
     """
@@ -956,15 +1034,14 @@ class ManualAttendanceForm(forms.Form):
     )
 
     def clean_override_reason(self):
-        """Ensure a manual attendance change includes a written reason."""
-        # Override reason is mandatory for manual roll records.
+        """Require a written reason for a manual attendance change."""
         reason = self.cleaned_data.get("override_reason", "").strip()
         if not reason:
             raise forms.ValidationError("A written justification reason is required for manual roll entries.")
         return reason
 
 
-class AssessmentCreateForm(forms.Form):
+class AssessmentCreateForm(SafeTextMixin, forms.Form):
     """
     Form for Instructors to author a coursework assessment that students answer with file uploads.
     """
@@ -1031,7 +1108,7 @@ class AssessmentCreateForm(forms.Form):
         return cleaned_data
 
 
-class CourseFileForm(forms.Form):
+class CourseFileForm(SafeTextMixin, forms.Form):
     """
     Form for course staff to add a material file (slides, notes) to a course.
     """
@@ -1061,7 +1138,7 @@ class AssessmentFileUploadForm(forms.Form):
 # Grades & change requests forms
 
 
-class GradeEntryForm(forms.Form):
+class GradeEntryForm(SafeTextMixin, forms.Form):
     """
     Form for TAs and instructors to input manual scores and feedback.
     """
@@ -1108,7 +1185,7 @@ class GradeReleaseForm(forms.Form):
     )
 
 
-class GradeChangeRequestForm(forms.Form):
+class GradeChangeRequestForm(SafeTextMixin, forms.Form):
     """
     Form for instructors to request a formal score change on a released grade.
     """
@@ -1134,7 +1211,7 @@ class GradeChangeRequestForm(forms.Form):
     )
 
 
-class GradeChangeRequestReviewForm(forms.Form):
+class GradeChangeRequestReviewForm(SafeTextMixin, forms.Form):
     """
     Form for department heads to approve or reject a requested grade modification.
     """
@@ -1183,7 +1260,7 @@ class ScheduleFilterForm(forms.Form):
             self.fields["course"].queryset = courses
 
 
-class AttendanceHistoryFilterForm(forms.Form):
+class AttendanceHistoryFilterForm(SafeTextMixin, forms.Form):
     """Validate staff filters on the attendance history list."""
 
     q = forms.CharField(required=False, max_length=150, label="Student")
@@ -1207,7 +1284,7 @@ class AttendanceHistoryFilterForm(forms.Form):
             self.fields["course"].queryset = courses
 
 
-class CourseGradesFilterForm(forms.Form):
+class CourseGradesFilterForm(SafeTextMixin, forms.Form):
     """Validate assessment, status, and student filters on the course gradebook."""
 
     q = forms.CharField(required=False, max_length=150, label="Student")

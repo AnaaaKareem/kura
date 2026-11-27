@@ -1,3 +1,14 @@
+"""Database models for Kura.
+
+Groups, in order: custom column types, enumerations, the user model, departments
+and roles, profiles, sessions and tokens, courses, files, attendance, assessments,
+grades, and the single-row security policy.
+
+Database CHECK constraints repeat the main business rules (file size, score range,
+date order) so a bug in the application cannot store invalid data. Row-level
+security policies on the sensitive tables live in the migrations.
+"""
+
 import ipaddress
 import uuid
 from decimal import Decimal
@@ -258,12 +269,22 @@ class UserManager(BaseUserManager):
             raise ValueError("The Email field must be set")
         email = self.normalize_email(email)
         user = self.model(email=email, **extra_fields)
+        # Password complexity/HIBP validation runs in the calling forms before create_user; CLI/tests use create_user directly.
         if password:
-            user.set_password(password)
+            user.set_password(password)  # nosemgrep: python.django.security.audit.unvalidated-password.unvalidated-password
         else:
             user.set_unusable_password()
         user.save(using=self._db)
         return user
+
+    @classmethod
+    def normalize_email(cls, email):
+        """Normalize account emails consistently with NFKC and lowercase ASCII handling."""
+        if not email:
+            return ""
+        import unicodedata
+
+        return unicodedata.normalize("NFKC", str(email).strip()).strip().lower()
 
     def create_superuser(self, email, password=None, **extra_fields):
         """Create a user with active status and the Admin system role."""
@@ -731,6 +752,7 @@ class StoredFile(models.Model):
 
     class Meta:
         db_table = "stored_files"
+        # Database-level copies of the upload rules, so a bug in the app cannot store an oversize or unlisted file type.
         constraints = [
             models.CheckConstraint(
                 condition=models.Q(size_bytes__gt=0) & models.Q(size_bytes__lte=MAX_UPLOAD_BYTES),
@@ -756,6 +778,8 @@ class FileContent(models.Model):
     file = models.OneToOneField(
         StoredFile, on_delete=models.CASCADE, primary_key=True, related_name="content", db_column="file_id"
     )
+    # With Vault on, `content` is AES-256-GCM ciphertext. `wrapped_key` is the per-file data key encrypted by Vault,
+    # and `nonce` is the GCM nonce. encryption_version 0 marks a legacy or development row stored as plain bytes.
     content = models.BinaryField()
     wrapped_key = models.TextField(blank=True, default="")
     nonce = models.BinaryField(max_length=12, blank=True, default=b"")
@@ -771,10 +795,11 @@ class FileContent(models.Model):
 
 class OutgoingEmailStatus(models.TextChoices):
     """
-    Where an email is in the outbox: waiting, sent, or given up on.
+    Where an email is in the outbox: waiting, pending lookup, sent, or given up on.
     """
 
     PENDING = "pending", "Pending"
+    PENDING_LOOKUP = "pending_lookup", "Pending lookup"
     SENT = "sent", "Sent"
     FAILED = "failed", "Failed"
 
@@ -795,7 +820,7 @@ class OutgoingEmail(models.Model):
     to_email = models.EmailField(max_length=255)
     subject = models.CharField(max_length=200)
     body = models.TextField()
-    status = models.CharField(max_length=10, choices=OutgoingEmailStatus.choices, default=OutgoingEmailStatus.PENDING)
+    status = models.CharField(max_length=20, choices=OutgoingEmailStatus.choices, default=OutgoingEmailStatus.PENDING)
     attempts = models.PositiveSmallIntegerField(default=0)
     last_error = models.CharField(max_length=255, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -1035,7 +1060,10 @@ class AssessmentAttempt(models.Model):
     submitted_at = models.DateTimeField(null=True, blank=True)
     ip_address = models.GenericIPAddressField()
     user_agent = models.CharField(max_length=255, null=True, blank=True)
+    # Set when the attempt is sealed. The hash covers the files, and the signature covers the hash plus identifiers
+    # (see kura/signing.py), so a later edit to either is detectable.
     submission_hash = FixedCharField(max_length=SHA256_HEX, null=True, blank=True)
+    submission_signature = models.TextField(blank=True, default="")
 
     class Meta:
         db_table = "assessment_attempts"
@@ -1099,10 +1127,13 @@ class Grade(models.Model):
         settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="finalized_grades"
     )
     finalized_at = models.DateTimeField(null=True, blank=True)
+    # Signatures made when the grade was finalized and released. They let a later check detect a score changed in the database.
+    finalization_signature = models.TextField(blank=True, default="")
     released_by = models.ForeignKey(
         settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="released_grades"
     )
     released_at = models.DateTimeField(null=True, blank=True)
+    release_signature = models.TextField(blank=True, default="")
 
     class Meta:
         db_table = "grades"
@@ -1264,6 +1295,7 @@ class PasswordHistory(models.Model):
 class SecurityPolicy(models.Model):
     """Single-row configurable security policy edited by Admins with step-up MFA (O6)."""
 
+    # The primary key is always 1 (see the singleton constraint below). The validators set the safe range an Admin may choose.
     id = models.PositiveSmallIntegerField(primary_key=True, default=1, editable=False)
     min_password_length = models.PositiveSmallIntegerField(
         default=12, validators=[MinValueValidator(12), MaxValueValidator(128)]
@@ -1328,6 +1360,7 @@ class SecurityPolicy(models.Model):
 
 def get_security_policy():
     """Return active SecurityPolicy values from the DB, falling back to settings defaults."""
+    # Defaults come from settings, so the site still works before the policy row exists or while the database is down.
     min_pw = 12
     for validator in getattr(settings, "AUTH_PASSWORD_VALIDATORS", []):
         if validator["NAME"].endswith("MinimumLengthValidator"):
@@ -1347,6 +1380,7 @@ def get_security_policy():
         "session_idle_minutes": max(1, getattr(settings, "SESSION_COOKIE_AGE", 1800) // 60),
         "session_absolute_hours": getattr(settings, "SESSION_ABSOLUTE_HOURS", 12),
     }
+    # A saved policy row overrides the defaults.
     try:
         row = SecurityPolicy.objects.filter(pk=1).first()
     except DatabaseError:

@@ -1,18 +1,67 @@
+"""Middleware that wraps every request with Kura's security checks.
+
+The order in settings.MIDDLEWARE matters. Outage handling runs first, then the
+login gate, then the database row-level security context, then session validation,
+onboarding rules (forced password change and MFA setup) and rate limits. Each class
+says what it blocks and what it does when its own dependency fails.
+"""
 import hmac
 import logging
 
 from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth import get_user_model, logout
+from django.db import DatabaseError, InterfaceError, OperationalError
 from django.http import HttpResponse
 from django.shortcuts import redirect
+from django.template import loader
 from django.urls import Resolver404, resolve, reverse
 from django.utils.crypto import constant_time_compare
 from django.utils import timezone
 from .models import UserSession, get_security_policy
-from .views import get_client_ip, hash_session_token, log_security_event
+from .views import HONEYPOT_PATHS, get_client_ip, hash_session_token, log_security_event
+
+_HONEYPOT_URL_PATHS = frozenset("/" + p.lstrip("/") for p in HONEYPOT_PATHS)
 
 User = get_user_model()
+
+
+class DependencyOutageMiddleware:
+    """Return HTTP 503 when PostgreSQL or Vault cannot serve a request.
+
+    Who can use it: Middleware stack for all incoming HTTP requests.
+    Security: Prevents database or Vault connection outages from surfacing as
+    unhandled 500 errors and emits server.dependency_unavailable without leaking details.
+    """
+
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    def _unavailable_response(self, request, error):
+        log_security_event(
+            request,
+            "server.dependency_unavailable",
+            {"error_type": type(error).__name__},
+            level=logging.ERROR,
+            include_actor=False,
+        )
+        html_body = loader.get_template("503.html").render({})
+        # Template 503.html is static with an empty context; HttpResponse avoids extra DB/context processors during outages.
+        response = HttpResponse(html_body, status=503)  # nosemgrep: python.django.security.audit.xss.direct-use-of-httpresponse.direct-use-of-httpresponse
+        response["Retry-After"] = "30"
+        return response
+
+    def __call__(self, request):
+        try:
+            return self.get_response(request)
+        except (OperationalError, InterfaceError) as error:
+            return self._unavailable_response(request, error)
+
+    def process_exception(self, request, exception):
+        # Catch dependency errors raised inside views before Django renders handler500.
+        if isinstance(exception, (OperationalError, InterfaceError)):
+            return self._unavailable_response(request, exception)
+        return None
 
 
 class SessionValidationMiddleware:
@@ -136,10 +185,14 @@ class SecurityEnforcementMiddleware:
 
         path = request.path_info
 
-        # Allow static files, media uploads, and logout without redirection.
+        # Allow static files, media uploads, the public verification key, and logout without redirection.
         if settings.STATIC_URL and path.startswith(settings.STATIC_URL):
             return add_no_store_headers(self.get_response(request))
         if settings.MEDIA_URL and settings.MEDIA_URL != "/" and path.startswith(settings.MEDIA_URL):
+            return add_no_store_headers(self.get_response(request))
+        if path == reverse("kura:receipts_public_key"):
+            return self.get_response(request)
+        if path in _HONEYPOT_URL_PATHS:
             return add_no_store_headers(self.get_response(request))
         if path == reverse("kura:logout"):
             return add_no_store_headers(self.get_response(request))
@@ -177,6 +230,8 @@ class RateLimitMiddleware:
         # Course material files.
         "course_file_upload",
     }
+    # MFA resets are rare and sensitive, so they get a much tighter budget: 5 per hour.
+    MFA_RESET_URL_NAMES = {"mfa_reset", "admin_user_mfa_reset"}
     # List pages with a free-text "q" filter.
     # Enrollment search has its own limit in views.py.
     SEARCH_URL_NAMES = {
@@ -196,9 +251,7 @@ class RateLimitMiddleware:
         limit = None
         bucket = None
         window = 60
-        # Uploads are POST.
-        # Searches are GET and only count when a search term is sent, so plain page loads and pagination stay free.
-        # Counting only touches the rate-limit cache.
+        # Uploads are POST. Searches are GET and only count when a search term is sent, so plain page loads and pagination stay free.
         has_search_term = request.method == "GET" and request.GET.get("q", "").strip() != ""
         if request.method == "POST" or has_search_term:
             try:
@@ -209,6 +262,10 @@ class RateLimitMiddleware:
                 if match.url_name in self.UPLOAD_URL_NAMES:
                     limit = 20
                     bucket = "upload"
+                elif match.url_name in self.MFA_RESET_URL_NAMES:
+                    limit = 5
+                    bucket = "mfa_reset"
+                    window = 3600
             elif match is not None and match.url_name in self.SEARCH_URL_NAMES:
                 limit = 60
                 bucket = "search"
@@ -224,21 +281,32 @@ class RateLimitMiddleware:
 
             # Use the shared DatabaseCache so all Gunicorn workers enforce both per-user and per-IP counters (AUTH-08, P7).
             ratelimit_cache = caches["ratelimit"]
-            if any(ratelimit_cache.get(key, 0) >= limit for key in cache_keys):
-                log_security_event(request, "ratelimit.hit", {"bucket": bucket}, logging.WARNING)
-                response = HttpResponse("Rate limit exceeded. Please wait before retrying.", status=429)
-                response["Retry-After"] = str(window)
-                return response
-            for key in cache_keys:
-                ratelimit_cache.set(key, ratelimit_cache.get(key, 0) + 1, timeout=window)
+            try:
+                if any(ratelimit_cache.get(key, 0) >= limit for key in cache_keys):
+                    log_security_event(request, "ratelimit.hit", {"bucket": bucket}, logging.WARNING)
+                    response = HttpResponse("Rate limit exceeded. Please wait before retrying.", status=429)
+                    response["Retry-After"] = str(window)
+                    return response
+                for key in cache_keys:
+                    ratelimit_cache.set(key, ratelimit_cache.get(key, 0) + 1, timeout=window)
+            except DatabaseError as error:
+                # Fail closed with 503 if the rate-limit backing store is unreachable.
+                log_security_event(
+                    request,
+                    "server.dependency_unavailable",
+                    {"error_type": type(error).__name__},
+                    level=logging.ERROR,
+                    include_actor=False,
+                )
+                return HttpResponse("Service unavailable.", status=503)
 
         return self.get_response(request)
 
 
 class RowLevelSecurityMiddleware:
     """
-    Sets the active user ID in the PostgreSQL connection session for Row-Level Security.
-    Ensures database-level isolation so SQL queries only return records the user may view.
+    Set the active user ID on the PostgreSQL connection so Row-Level Security
+    limits every query to records the user may view.
     """
 
     def __init__(self, get_response):
@@ -254,7 +322,7 @@ class RowLevelSecurityMiddleware:
                     # Use set_config(..., false) for session-wide SET with psycopg 3 bound parameters.
                     cursor.execute("SELECT set_config('kura.current_user_id', %s, false);", [str(request.user.id)])
             except Exception as error:
-                # Fail closed: database policies treat a missing user id as unrestricted.
+                # Fail closed: stop the request here so no view runs without the row-level security user id set.
                 log_security_event(
                     request,
                     "rls.context_failed",

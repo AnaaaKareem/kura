@@ -59,14 +59,15 @@ from .models import (
 )
 from .views import hash_attendance_passcode, hash_session_token
 
-# Complete 90-route contract registry matching kura/urls.py (83) + config/urls.py (7).
+# Complete 91-route contract registry matching kura/urls.py (84) + config/urls.py (7).
 ROUTE_CLASS_MAP = {
-    # CLS-01: Public & Pre-MFA Auth (9 routes)
+    # CLS-01: Public & Pre-MFA Auth (10 routes)
     "kura:login": {"cls": "CLS-01", "methods": ("GET", "POST"), "public": True, "csrf_exempt": False, "fresh_mfa": False, "kw": None},
     "kura:mfa_verify": {"cls": "CLS-01", "methods": ("GET", "POST"), "public": True, "csrf_exempt": False, "fresh_mfa": False, "kw": None},
     "kura:password_reset_request": {"cls": "CLS-01", "methods": ("GET", "POST"), "public": True, "csrf_exempt": False, "fresh_mfa": False, "kw": None},
     "kura:password_reset_confirm": {"cls": "CLS-01", "methods": ("GET", "POST"), "public": True, "csrf_exempt": False, "fresh_mfa": False, "kw": "reset_token"},
     "kura:privacy_notice": {"cls": "CLS-01", "methods": ("GET",), "public": True, "csrf_exempt": False, "fresh_mfa": False, "kw": None},
+    "kura:receipts_public_key": {"cls": "CLS-01", "methods": ("GET",), "public": True, "csrf_exempt": False, "fresh_mfa": False, "kw": None},
     "fido2_auth": {"cls": "CLS-01", "methods": ("GET",), "public": True, "csrf_exempt": False, "fresh_mfa": False, "kw": None},
     "fido2_begin_auth": {"cls": "CLS-01", "methods": ("GET",), "public": True, "csrf_exempt": False, "fresh_mfa": False, "kw": None},
     "fido2_complete_auth": {"cls": "CLS-01", "methods": ("POST",), "public": True, "csrf_exempt": True, "fresh_mfa": False, "kw": None},
@@ -79,6 +80,7 @@ ROUTE_CLASS_MAP = {
     "kura:mfa_setup": {"cls": "CLS-02", "methods": ("GET", "POST"), "public": False, "csrf_exempt": False, "fresh_mfa": True, "kw": None},
     "kura:mfa_setup_complete": {"cls": "CLS-02", "methods": ("GET",), "public": False, "csrf_exempt": False, "fresh_mfa": False, "kw": None},
     "kura:mfa_reauth": {"cls": "CLS-02", "methods": ("GET", "POST"), "public": False, "csrf_exempt": False, "fresh_mfa": False, "kw": None},
+    "kura:mfa_reset": {"cls": "CLS-02", "methods": ("GET", "POST"), "public": False, "csrf_exempt": False, "fresh_mfa": False, "kw": None},
     "kura:passkey_manage": {"cls": "CLS-02", "methods": ("GET",), "public": False, "csrf_exempt": False, "fresh_mfa": True, "kw": None},
     "kura:passkey_delete": {"cls": "CLS-02", "methods": ("POST",), "public": False, "csrf_exempt": False, "fresh_mfa": True, "kw": "passkey"},
     "start_fido2": {"cls": "CLS-02", "methods": ("GET",), "public": False, "csrf_exempt": False, "fresh_mfa": False, "kw": None},
@@ -100,6 +102,7 @@ ROUTE_CLASS_MAP = {
     "kura:user_deactivate": {"cls": "CLS-03", "methods": ("POST",), "public": False, "csrf_exempt": False, "fresh_mfa": True, "kw": "target_user"},
     "kura:user_lock_toggle": {"cls": "CLS-03", "methods": ("POST",), "public": False, "csrf_exempt": False, "fresh_mfa": False, "kw": "target_user"},
     "kura:user_roles": {"cls": "CLS-03", "methods": ("GET", "POST"), "public": False, "csrf_exempt": False, "fresh_mfa": True, "kw": "target_user"},
+    "kura:admin_user_mfa_reset": {"cls": "CLS-03", "methods": ("GET", "POST"), "public": False, "csrf_exempt": False, "fresh_mfa": True, "kw": "target_user"},
     "kura:admin_sessions": {"cls": "CLS-03", "methods": ("GET",), "public": False, "csrf_exempt": False, "fresh_mfa": False, "kw": None},
     "kura:admin_sessions_revoke": {"cls": "CLS-03", "methods": ("POST",), "public": False, "csrf_exempt": False, "fresh_mfa": False, "kw": None},
     "kura:security_policy": {"cls": "CLS-03", "methods": ("GET", "POST"), "public": False, "csrf_exempt": False, "fresh_mfa": True, "kw": None},
