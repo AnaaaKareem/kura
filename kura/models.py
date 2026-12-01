@@ -1058,6 +1058,7 @@ class AssessmentAttempt(models.Model):
     status = models.CharField(max_length=30, choices=AttemptStatus.choices, default=AttemptStatus.IN_PROGRESS)
     started_at = models.DateTimeField(auto_now_add=True)
     submitted_at = models.DateTimeField(null=True, blank=True)
+    late_by_seconds = models.PositiveIntegerField(default=0)
     ip_address = models.GenericIPAddressField()
     user_agent = models.CharField(max_length=255, null=True, blank=True)
     # Set when the attempt is sealed. The hash covers the files, and the signature covers the hash plus identifiers
@@ -1074,6 +1075,15 @@ class AssessmentAttempt(models.Model):
                 name="attempt_no_min_1",
             ),
         ]
+
+    @property
+    def late_by_display(self):
+        """Format lateness as H:MM when submitted after the deadline."""
+        if not self.late_by_seconds:
+            return ""
+        total_minutes = 1 if self.late_by_seconds < 60 else self.late_by_seconds // 60
+        hours, minutes = divmod(total_minutes, 60)
+        return f"{hours}:{minutes:02d}"
 
     def __str__(self):
         """Formats this model's identifying fields for readable display."""

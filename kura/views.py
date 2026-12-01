@@ -5650,7 +5650,8 @@ def assessment_submit_view(request, attempt_id):
             return redirect("kura:assessment_take", attempt_id=attempt.id)
 
         # Seal the attempt, its SHA-256 hash, and its asymmetric signature together inside atomic().
-        attempt.submitted_at = min(timezone.now(), attempt.assessment.due_date)
+        attempt.submitted_at = timezone.now()
+        attempt.late_by_seconds = max(0, int((attempt.submitted_at - attempt.assessment.due_date).total_seconds()))
         attempt.status = AttemptStatus.REQUIRES_MANUAL_GRADING
         attempt.submission_hash = compute_submission_hash(attempt)
         attempt.submission_signature = sign_payload(build_submission_payload(attempt))
@@ -5664,6 +5665,10 @@ def assessment_submit_view(request, attempt_id):
             "",
             f"Kura received your submission for: {attempt.assessment.title}",
             f"Submitted at: {timezone.localtime(attempt.submitted_at).strftime('%d %b %Y, %H:%M:%S')}",
+        ]
+        if attempt.late_by_seconds > 0:
+            receipt_lines.append(f"Late by: {attempt.late_by_display}")
+        receipt_lines += [
             f"Submission integrity hash (SHA-256): {attempt.submission_hash}",
             f"Submission signature: {attempt.submission_signature}",
             f"Verify public key: {receipt_verify_url}",

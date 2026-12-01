@@ -239,3 +239,119 @@ class AccountActivationSecurityReviewTests(TestCase):
             resp = anon.post(reverse("kura:login"), {"email": "no.login@kura.edu", "password": candidate})
             self.assertNotEqual(resp.status_code, 302)
 
+
+
+class SubmissionLatenessSecurityReviewTests(TestCase):
+    """Verify late submissions record the real timestamp, lateness, receipt line, and hash."""
+
+    def setUp(self):
+        from decimal import Decimal
+        from kura.models import Assessment, Course, CourseStaff, Enrollment, EnrollmentStatus
+
+        self.dept = Department.objects.create(name="Late Dept", code="LATE")
+        self.instructor = _create_synthetic_user("late.instructor@kura.edu", ["Instructor"])
+        self.student = _create_synthetic_user("late.student@kura.edu", ["Student"])
+        self.course = Course.objects.create(
+            department=self.dept,
+            code="LATE101",
+            title="Late Course",
+            semester="1",
+            academic_year=2026,
+            is_published=True,
+            published_by=self.instructor,
+            published_at=timezone.now(),
+        )
+        CourseStaff.objects.create(course=self.course, user=self.instructor, staff_role="lead_instructor")
+        Enrollment.objects.create(course=self.course, student=self.student, status=EnrollmentStatus.ACTIVE)
+        self.assessment_late = Assessment.objects.create(
+            course=self.course,
+            title="Past Due CW",
+            max_score=Decimal("100.00"),
+            opens_at=timezone.now() - timezone.timedelta(days=1),
+            due_date=timezone.now() - timezone.timedelta(hours=2, minutes=15),
+            created_by=self.instructor,
+        )
+        self.assessment_ontime = Assessment.objects.create(
+            course=self.course,
+            title="On Time CW",
+            max_score=Decimal("100.00"),
+            opens_at=timezone.now() - timezone.timedelta(days=1),
+            due_date=timezone.now() + timezone.timedelta(hours=2),
+            created_by=self.instructor,
+        )
+        self.student_client, _ = create_authenticated_client(self.student)
+        self.instructor_client, _ = create_authenticated_client(self.instructor)
+
+    def _make_attempt_with_file(self, assessment):
+        from kura.models import AssessmentAttempt, AttemptFile, StoredFile
+
+        attempt = AssessmentAttempt.objects.create(
+            assessment=assessment,
+            student=self.student,
+            attempt_no=1,
+            ip_address="127.0.0.1",
+        )
+        stored = StoredFile.objects.create(
+            original_filename="answer.pdf",
+            mime_type="application/pdf",
+            size_bytes=128,
+            sha256_hash="a" * 64,
+            uploaded_by=self.student,
+        )
+        AttemptFile.objects.create(attempt=attempt, file=stored)
+        return attempt
+
+    def test_late_submission_records_real_time(self):
+        attempt = self._make_attempt_with_file(self.assessment_late)
+        before = timezone.now()
+        resp = self.student_client.post(reverse("kura:assessment_submit", kwargs={"attempt_id": attempt.id}))
+        self.assertEqual(resp.status_code, 302)
+        attempt.refresh_from_db()
+        self.assertGreaterEqual(attempt.submitted_at, before)
+        self.assertGreater(attempt.submitted_at, self.assessment_late.due_date)
+
+    def test_late_submission_sets_late_by_seconds(self):
+        attempt = self._make_attempt_with_file(self.assessment_late)
+        self.student_client.post(reverse("kura:assessment_submit", kwargs={"attempt_id": attempt.id}))
+        attempt.refresh_from_db()
+        self.assertGreaterEqual(attempt.late_by_seconds, 2 * 3600)
+        detail = self.student_client.get(reverse("kura:attempt_detail", kwargs={"attempt_id": attempt.id}))
+        self.assertContains(detail, f"Late by {attempt.late_by_display}")
+        marking = self.instructor_client.get(reverse("kura:grade_entry", kwargs={"attempt_id": attempt.id}))
+        self.assertContains(marking, f"Late by {attempt.late_by_display}")
+
+    def test_on_time_submission_has_zero_late_by(self):
+        attempt = self._make_attempt_with_file(self.assessment_ontime)
+        self.student_client.post(reverse("kura:assessment_submit", kwargs={"attempt_id": attempt.id}))
+        attempt.refresh_from_db()
+        self.assertEqual(attempt.late_by_seconds, 0)
+        receipt = OutgoingEmail.objects.get(event_key=f"submission-receipt:{attempt.id}")
+        self.assertNotIn("Late by:", receipt.body)
+
+    def test_receipt_shows_late_line(self):
+        attempt = self._make_attempt_with_file(self.assessment_late)
+        self.student_client.post(reverse("kura:assessment_submit", kwargs={"attempt_id": attempt.id}))
+        attempt.refresh_from_db()
+        receipt = OutgoingEmail.objects.get(event_key=f"submission-receipt:{attempt.id}")
+        self.assertIn("Submitted at:", receipt.body)
+        self.assertIn(f"Late by: {attempt.late_by_display}", receipt.body)
+
+    def test_hash_changes_with_submitted_at(self):
+        from kura.views import compute_submission_hash
+
+        attempt = self._make_attempt_with_file(self.assessment_ontime)
+        attempt.submitted_at = timezone.now()
+        hash_one = compute_submission_hash(attempt)
+        attempt.submitted_at = attempt.submitted_at + timezone.timedelta(seconds=30)
+        hash_two = compute_submission_hash(attempt)
+        self.assertNotEqual(hash_one, hash_two)
+
+    def test_finalize_attempts_records_real_time_and_lateness(self):
+        from django.core.management import call_command
+
+        attempt = self._make_attempt_with_file(self.assessment_late)
+        before = timezone.now()
+        call_command("finalize_attempts")
+        attempt.refresh_from_db()
+        self.assertGreaterEqual(attempt.submitted_at, before)
+        self.assertGreaterEqual(attempt.late_by_seconds, 2 * 3600)

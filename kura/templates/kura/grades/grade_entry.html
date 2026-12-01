@@ -19,7 +19,7 @@
         <p class="text-uppercase small fw-semibold text-body-secondary">{{ attempt.assessment.course.code }}</p>
         <h1 class="fs-3 fw-bold">Enter grade</h1>
         <p class="small text-body-secondary">
-            {{ attempt.assessment.title }} &bull; {% if attempt.student.first_name or attempt.student.last_name %}{{ attempt.student.first_name }} {{ attempt.student.last_name }}{% else %}{{ attempt.student.email }}{% endif %} &bull; Max score: <span class="text-nowrap fw-medium">{{ attempt.assessment.max_score }}</span>
+            {{ attempt.assessment.title }} &bull; {% if attempt.student.first_name or attempt.student.last_name %}{{ attempt.student.first_name }} {{ attempt.student.last_name }}{% else %}{{ attempt.student.email }}{% endif %} &bull; Max score: <span class="text-nowrap fw-medium">{{ attempt.assessment.max_score }}</span>{% if attempt.late_by_seconds > 0 %} &bull; <span class="badge text-bg-warning">Late by {{ attempt.late_by_display }}</span>{% endif %}
         </p>
     </header>
 
