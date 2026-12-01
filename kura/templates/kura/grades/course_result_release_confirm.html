@@ -1,0 +1,63 @@
+{% extends "kura/base.html" %}
+
+{% block title %}Confirm course result release - {{ course.code }} - Kura{% endblock %}
+
+{% block breadcrumbs %}
+<ol class="breadcrumb mb-0 small">
+    <li class="breadcrumb-item"><a href="{% url 'kura:home' %}">Dashboard</a></li>
+    <li class="breadcrumb-item"><a href="{% url 'kura:course_list' %}">Courses</a></li>
+    <li class="breadcrumb-item"><a href="{% url 'kura:course_grades' course.id %}">Gradebook</a></li>
+    <li class="breadcrumb-item active" aria-current="page">Confirm release</li>
+</ol>
+{% endblock %}
+
+{% block content %}
+<div class="vstack gap-4">
+    <header class="vstack gap-1">
+        <p class="text-uppercase small fw-semibold text-body-secondary">{{ course.code }}</p>
+        <h1 class="fs-3 fw-bold">Release course results</h1>
+        <p class="small text-body-secondary">Review the active students and calculated scores below before publishing to transcripts.</p>
+    </header>
+
+    {% if pending_releases %}
+    <div class="card card-body p-0 table-responsive">
+        <table class="table table-sm align-middle mb-0">
+            <caption class="visually-hidden">Course results to be released</caption>
+            <thead>
+                <tr>
+                    <th>Student</th>
+                    <th class="text-nowrap">Calculated score</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for row in pending_releases %}
+                <tr>
+                    <td>
+                        {% if row.student.first_name or row.student.last_name %}
+                        {{ row.student.first_name }} {{ row.student.last_name }} ({{ row.student.email }})
+                        {% else %}
+                        {{ row.student.email }}
+                        {% endif %}
+                    </td>
+                    <td class="text-nowrap fw-semibold">{{ row.final_score }}%</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+
+    <form method="post" action="{% url 'kura:course_result_release' course.id %}" class="d-flex gap-2">
+        {% csrf_token %}
+        <button type="submit" class="btn btn-primary btn-sm">Confirm release to transcripts</button>
+        <a href="{% url 'kura:course_grades' course.id %}" class="btn btn-outline-secondary btn-sm">Cancel</a>
+    </form>
+    {% else %}
+    <div class="alert alert-info small mb-0">
+        No unreleased results with released grades are ready to publish.
+    </div>
+    <div>
+        <a href="{% url 'kura:course_grades' course.id %}" class="btn btn-outline-secondary btn-sm">Back to gradebook</a>
+    </div>
+    {% endif %}
+</div>
+{% endblock %}

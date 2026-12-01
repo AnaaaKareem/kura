@@ -127,7 +127,8 @@ step_django_suite() {
     if [ "$rc" = 0 ]; then
         "$PY" manage.py test kura kura.tests_security_leads_part1 kura.tests_security_leads_part2 \
             kura.tests_security_routes kura.tests_security_gaps kura.tests_signatures \
-            kura.tests_owasp_regression kura.tests_final_gaps kura.tests_mfa_reset --noinput -v 2 2>&1 \
+            kura.tests_owasp_regression kura.tests_final_gaps kura.tests_mfa_reset \
+            kura.tests_security_review --noinput -v 2 2>&1 \
             | grep -vE '^time=' | sed -E 's/(session|csrf|token)[a-z_]*=[A-Za-z0-9_-]{16,}/\1=<redacted>/Ig'
         rc="${PIPESTATUS[0]}"
     fi

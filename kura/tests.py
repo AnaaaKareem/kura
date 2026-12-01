@@ -1252,6 +1252,7 @@ class AdminStaffAccountsTests(TestCase):
             office_location="B204",
         )
         login_with_session(self.client, self.admin)
+        confirm_second_factor(self.client)
 
         # Lock the account, then check the expiry message and updated list controls.
         response = self.client.post(
@@ -1788,6 +1789,30 @@ class AssessmentEditLockTests(TransactionTestCase):
         course = Course.objects.create(department=department, code="RL1", title="Result locks", semester="1", academic_year=2026)
         CourseStaff.objects.create(course=course, user=instructor, staff_role="lead_instructor", can_release_grades=True)
         Enrollment.objects.create(course=course, student=student, status=EnrollmentStatus.ACTIVE)
+        now = timezone.now()
+        assessment = Assessment.objects.create(
+            course=course,
+            title="Lock Exam",
+            max_score=Decimal("100.00"),
+            opens_at=now - timezone.timedelta(days=2),
+            due_date=now - timezone.timedelta(days=1),
+            created_by=instructor,
+        )
+        attempt = AssessmentAttempt.objects.create(
+            assessment=assessment,
+            student=student,
+            attempt_no=1,
+            status=AttemptStatus.REQUIRES_MANUAL_GRADING,
+            submitted_at=now - timezone.timedelta(days=1),
+            ip_address="127.0.0.1",
+        )
+        Grade.objects.create(
+            assessment=assessment,
+            student=student,
+            attempt=attempt,
+            score=Decimal("80.00"),
+            status=GradeStatus.RELEASED,
+        )
         result = CourseResult.objects.create(course=course, student=student, final_score=Decimal("75.00"), status=GradeStatus.DRAFT)
         client = Client()
         login_with_session(client, instructor)

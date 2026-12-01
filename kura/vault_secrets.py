@@ -17,9 +17,8 @@ from django.conf import settings
 
 logger = logging.getLogger("kura.security")
 
-# KV v2 paths for secrets that used to live in Docker secret files.
+# KV v2 path for secrets that used to live in Docker secret files.
 GMAIL_APP_PASSWORD_PATH = "gmail-app-password"
-MIGRATOR_KEY_PATH = "migrator-key"
 
 _client_cache = {"client": None}
 
@@ -69,21 +68,4 @@ def get_gmail_app_password():
     except Exception as error:  # Vault unreachable, auth failure, missing path
         # Log only the exception class name, never the path payload or credential value.
         logger.warning("Vault unavailable for gmail app password: %s", type(error).__name__)  # nosemgrep: python.lang.security.audit.logging.logger-credential-leak.python-logger-credential-disclosure
-    return ""
-
-
-def get_migrator_key():
-    """
-    Return the migration private key from Vault, or empty string if unavailable.
-
-    Does not gate on VAULT_ENABLED: the entrypoint calls this with
-    VAULT_ENABLED=False (migrations don't use Vault database credentials)
-    but still needs the migrator key from Vault KV.
-    """
-    try:
-        value = get_secret(MIGRATOR_KEY_PATH)
-        if value:
-            return value
-    except Exception as error:
-        logger.warning("Vault unavailable for migrator key: %s", type(error).__name__)
     return ""

@@ -5,7 +5,7 @@ description: "Never ban Kura's own internal addresses"
 whitelist:
   reason: "internal Docker or loopback address"
   cidr:
-    # The host itself.
-    - "127.0.0.0/8"
-    # Docker's private networks (all of Kura's networks are inside this range, including nginx at 172.28.10.20).
-    - "172.16.0.0/12"
+    # The host loopback address.
+    - "127.0.0.1/32"
+    # Kura's Docker networks (frontend 172.28.10.0/24, backend 172.28.20.0/24, egress 172.28.60.0/24).
+    - "172.28.0.0/16"

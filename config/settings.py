@@ -475,8 +475,9 @@ FIDO_SERVER_NAME = "Kura LMS"
 MFA_METHODS = ["FIDO2"]
 MFA_ALWAYS_RESTART = False
 # Ask for real passkeys (Windows Hello, Apple Passwords, phone, password managers) first. A physical key still works; the browser lists it as one choice.
+# The authenticator must verify the user (PIN, biometric, or device unlock).
 MFA_FIDO2_RESIDENT_KEY = ResidentKeyRequirement.PREFERRED
-MFA_FIDO2_USER_VERIFICATION = UserVerificationRequirement.PREFERRED
+MFA_FIDO2_USER_VERIFICATION = UserVerificationRequirement.REQUIRED
 MFA_REDIRECT_AFTER_REGISTRATION = "kura:passkey_manage"
 MFA_SUCCESS_REGISTRATION_MSG = "Passkey successfully enrolled."
 MFA_LOGIN_CALLBACK = "kura.views.mfa_login_callback"

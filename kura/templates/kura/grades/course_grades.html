@@ -174,12 +174,9 @@
         <div class="d-flex flex-column gap-2 flex-sm-row align-items-sm-center justify-content-sm-between">
             <h2 class="fs-5 fw-semibold">Calculated final results</h2>
             {% if can_release %}
-            <form method="post" action="{% url 'kura:course_result_release' course.id %}" data-confirm-action="Release all calculated final course results to student transcripts? This publishes results officially." data-confirm-tone="primary">
-                {% csrf_token %}
-                <button type="submit" class="btn btn-primary btn-sm">
-                    Release to transcripts
-                </button>
-            </form>
+            <a href="{% url 'kura:course_result_release' course.id %}" class="btn btn-primary btn-sm">
+                Release to transcripts
+            </a>
             {% endif %}
         </div>
         <div class="card card-body mb-3 p-0 table-responsive">

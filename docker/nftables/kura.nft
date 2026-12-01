@@ -77,5 +77,6 @@ chain web_egress {
         # Web egress: jump to web_egress chain for traffic from the web container's egress address.
         # kura-egress is the bridge name pinned for the egress network in docker-compose.yml. Keep the two names the same.
         iifname "kura-egress" ip saddr 172.28.60.10 jump web_egress
+        meta nfproto ipv6 iifname "kura-egress" drop
     }
 }
