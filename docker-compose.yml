@@ -950,6 +950,9 @@ networks:
   backend:
     driver: bridge
     internal: true
+    ipam:
+      config:
+        - subnet: 172.28.20.0/24
   observability:
     driver: bridge
   # Only the Docker API proxy, Alloy and CrowdSec may reach this internal network.

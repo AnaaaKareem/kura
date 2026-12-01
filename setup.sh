@@ -552,7 +552,11 @@ cmd_vault_init() {
         token_policies=kura-web \
         token_type=batch \
         token_ttl=15m \
-        token_max_ttl=15m > /dev/null
+        token_max_ttl=15m \
+        secret_id_ttl=24h \
+        secret_id_num_uses=0 \
+        secret_id_bound_cidrs=172.28.20.0/24 \
+        token_bound_cidrs=172.28.20.0/24 > /dev/null
 
     # Write Django's two login values into Docker secret files, then give them to the Django user (mode 600, UID 10001).
     vault_root read -field=role_id auth/approle/role/kura-web/role-id > "$SECRETS_DIR/vault_role_id.txt"
