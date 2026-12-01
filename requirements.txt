@@ -9,7 +9,7 @@ nh3==0.3.7
 markdown-it-py==4.2.0
 python-magic==0.4.27
 django-csp==4.0
-gunicorn==27.0.0
+gunicorn==27.0.1
 hvac==2.4.0
 cryptography==50.0.2
 django-mfa2==3.2.0
