@@ -3244,8 +3244,8 @@ def staff_create_view(request):
             # Create user account requiring password rotation on first login.
             new_user = User.objects.create_user(
                 email=email,
-                # Nobody ever sees this random password. The user sets their own through the emailed link.
-                password=secrets.token_urlsafe(32),
+                # Leave the initial password unusable until the user sets one via the emailed link.
+                password=None,
                 first_name=first_name,
                 last_name=last_name,
                 must_change_password=True,
@@ -3646,8 +3646,8 @@ def student_create_view(request):
         with transaction.atomic():
             new_user = User.objects.create_user(
                 email=email,
-                # Nobody ever sees this random password. The user sets their own through the emailed link.
-                password=secrets.token_urlsafe(32),
+                # Leave the initial password unusable until the user sets one via the emailed link.
+                password=None,
                 first_name=first_name,
                 last_name=last_name,
                 must_change_password=True,

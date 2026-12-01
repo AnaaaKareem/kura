@@ -6,9 +6,18 @@ import subprocess
 from pathlib import Path
 from unittest import skipIf
 
+from unittest.mock import patch
+
 import yaml
 from django.conf import settings
-from django.test import SimpleTestCase
+from django.core.cache import caches
+from django.core.exceptions import ValidationError
+from django.test import Client, SimpleTestCase, TestCase, override_settings
+from django.urls import reverse
+from django.utils import timezone
+
+from kura.models import AcademicLevel, Department, OutgoingEmail, PasswordResetToken, User
+from kura.tests_security_fixtures import _create_synthetic_user, create_authenticated_client
 
 BASE_DIR = Path(settings.BASE_DIR)
 
@@ -85,3 +94,110 @@ class ComposeSecurityTests(SimpleTestCase):
         self.assertIn("secret_id_ttl=24h", setup_text)
         self.assertIn("secret_id_bound_cidrs=172.28.20.0/24", setup_text)
         self.assertIn("token_bound_cidrs=172.28.20.0/24", setup_text)
+
+
+ACTIVATION_LINK_RE = re.compile(r"/password/reset/([A-Za-z0-9_-]+)/")
+STRONG_TEST_PASSWORD = "KuraReview!2026#SecurePass"
+
+
+@override_settings(SITE_URL="https://kura.example.com")
+class AccountActivationSecurityReviewTests(TestCase):
+    """Verify new accounts start with unusable passwords and single-use activation links."""
+
+    def setUp(self):
+        caches["ratelimit"].clear()
+        self.admin = _create_synthetic_user("review_admin@kura.edu", ["Admin"])
+        self.registrar = _create_synthetic_user("review_registrar@kura.edu", ["Registrar"])
+        self.department = Department.objects.create(name="Review Dept", code="REV")
+        self.admin_client, _ = create_authenticated_client(self.admin)
+        self.registrar_client, _ = create_authenticated_client(self.registrar)
+
+    def _create_staff(self, email="review.staff@kura.edu"):
+        return self.admin_client.post(
+            reverse("kura:staff_create"),
+            {
+                "email": email,
+                "first_name": "Review",
+                "last_name": "Staff",
+                "department": self.department.id,
+                "staff_title": "Instructor",
+            },
+        )
+
+    def _create_student(self, email="review.student@kura.edu"):
+        return self.registrar_client.post(
+            reverse("kura:student_create"),
+            {
+                "email": email,
+                "first_name": "Review",
+                "last_name": "Student",
+                "department": self.department.id,
+                "current_level": AcademicLevel.YEAR_1,
+                "matriculation_year": "2026",
+            },
+        )
+
+    def _extract_token(self, email):
+        msg = OutgoingEmail.objects.get(to_email=email, event_key__startswith="account-activation:")
+        match = ACTIVATION_LINK_RE.search(msg.body)
+        self.assertIsNotNone(match)
+        return match.group(1)
+
+    def test_staff_create_does_not_store_password_in_session(self):
+        response = self._create_staff()
+        self.assertRedirects(response, reverse("kura:staff_list"))
+        for key in self.admin_client.session.keys():
+            self.assertNotIn("password", key.lower())
+        listing = self.admin_client.get(reverse("kura:staff_list"))
+        self.assertNotIn(b"Temporary password", listing.content)
+
+    def test_new_account_has_unusable_password(self):
+        self._create_staff("unusable.staff@kura.edu")
+        self._create_student("unusable.student@kura.edu")
+        staff = User.objects.get(email="unusable.staff@kura.edu")
+        student = User.objects.get(email="unusable.student@kura.edu")
+        self.assertFalse(staff.has_usable_password())
+        self.assertFalse(student.has_usable_password())
+
+    @patch("kura.views.check_breached_password")
+    def test_activation_token_is_single_use(self, _mock_breach):
+        self._create_staff("single.use@kura.edu")
+        token = self._extract_token("single.use@kura.edu")
+        url = reverse("kura:password_reset_confirm", kwargs={"token": token})
+        anon = Client()
+        resp = anon.post(url, {"new_password": STRONG_TEST_PASSWORD, "confirm_password": STRONG_TEST_PASSWORD})
+        self.assertRedirects(resp, reverse("kura:login"))
+        second = anon.post(url, {"new_password": STRONG_TEST_PASSWORD + "2", "confirm_password": STRONG_TEST_PASSWORD + "2"})
+        self.assertRedirects(second, reverse("kura:password_reset_request"))
+
+    def test_activation_token_expires(self):
+        self._create_staff("expired.link@kura.edu")
+        token = self._extract_token("expired.link@kura.edu")
+        record = PasswordResetToken.objects.get(user__email="expired.link@kura.edu")
+        record.expires_at = timezone.now() - timezone.timedelta(seconds=1)
+        record.save(update_fields=["expires_at"])
+        url = reverse("kura:password_reset_confirm", kwargs={"token": token})
+        resp = Client().get(url)
+        self.assertRedirects(resp, reverse("kura:password_reset_request"))
+        self.assertFalse(User.objects.get(email="expired.link@kura.edu").has_usable_password())
+
+    @patch(
+        "kura.views.check_breached_password",
+        side_effect=ValidationError("Password breached", code="password_breached"),
+    )
+    def test_activation_rejects_breached_password(self, _mock_breach):
+        self._create_staff("breached.link@kura.edu")
+        token = self._extract_token("breached.link@kura.edu")
+        url = reverse("kura:password_reset_confirm", kwargs={"token": token})
+        resp = Client().post(url, {"new_password": STRONG_TEST_PASSWORD, "confirm_password": STRONG_TEST_PASSWORD})
+        self.assertEqual(resp.status_code, 400)
+        self.assertFalse(User.objects.get(email="breached.link@kura.edu").has_usable_password())
+        self.assertIsNone(PasswordResetToken.objects.get(user__email="breached.link@kura.edu").used_at)
+
+    def test_creator_cannot_log_in_as_new_user(self):
+        self._create_staff("no.login@kura.edu")
+        anon = Client()
+        for candidate in ("", "password", "KuraPass!2026#Admin", "TestPass123!"):
+            resp = anon.post(reverse("kura:login"), {"email": "no.login@kura.edu", "password": candidate})
+            self.assertNotEqual(resp.status_code, 302)
+
