@@ -125,15 +125,6 @@ services:
       - ./certs/internal/ca.crt:/certs/internal/ca.crt:ro
       - ./certs/internal/web.crt:/certs/internal/web.crt:ro
       - ./certs/internal/web.key:/certs/internal/web.key:ro
-      # Migration key (readable only by root and group 10002). Used only at start-up,
-      # then Gunicorn runs without that group and can never read it.
-      - ./certs/internal/migrator.crt:/certs/internal/migrator.crt:ro
-      - ./certs/internal/migrator.key:/certs/internal/migrator.key:ro
-      # Bind-mount application source so security fixes (kura/__init__.py jose shim,
-      # kura/logging_utils.py RedactSecretsFilter) take effect without rebuilding the image.
-      # In production, these changes are baked into the image at build time.
-      - ./kura:/app/kura:ro
-      - ./config:/app/config:ro
     # app: only the WAF can reach Django, so the WAF cannot be bypassed.
     # backend: so Django can reach PostgreSQL and Vault.
     # clamav: internal network shared only with ClamAV (INSTREAM is plain TCP; CFG-06).

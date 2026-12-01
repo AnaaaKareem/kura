@@ -178,6 +178,30 @@ class ComposeSecurityTests(SimpleTestCase):
         self.assertEqual(str(env.get("POST")), "0")
         self.assertEqual(str(env.get("EXEC")), "0")
 
+    @skipIf(not (BASE_DIR / "docker-compose.yml").exists(), "docker-compose.yml missing")
+    def test_web_service_has_no_migrator_key_mount(self):
+        compose = _load_compose()
+        web_vols = compose["services"]["web"].get("volumes") or []
+        for vol in web_vols:
+            vol_str = vol if isinstance(vol, str) else f"{vol.get('source', '')}:{vol.get('target', '')}"
+            self.assertNotIn("migrator.crt", vol_str)
+            self.assertNotIn("migrator.key", vol_str)
+
+    @skipIf(not (BASE_DIR / "docker-compose.yml").exists(), "docker-compose.yml missing")
+    def test_web_service_has_no_source_bind_mounts(self):
+        compose = _load_compose()
+        web_vols = compose["services"]["web"].get("volumes") or []
+        for vol in web_vols:
+            vol_str = vol if isinstance(vol, str) else f"{vol.get('source', '')}:{vol.get('target', '')}"
+            self.assertNotIn("./kura:/app/kura", vol_str)
+            self.assertNotIn("./config:/app/config", vol_str)
+
+    def test_vault_secrets_has_no_migrator_key_getter(self):
+        from kura import vault_secrets
+
+        self.assertFalse(hasattr(vault_secrets, "get_migrator_key"))
+        self.assertFalse(hasattr(vault_secrets, "MIGRATOR_KEY_PATH"))
+
 
 ACTIVATION_LINK_RE = re.compile(r"/password/reset/([A-Za-z0-9_-]+)/")
 STRONG_TEST_PASSWORD = "KuraReview!2026#SecurePass"
