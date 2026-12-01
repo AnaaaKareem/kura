@@ -208,7 +208,7 @@ def check_breached_password(password):
                     )
     except OSError as error:
         # Preserve the existing fail-open behavior without logging a password or hash.
-        log_security_event(None, "auth.breach_check.unavailable", {"error_type": type(error).__name__}, level=logging.WARNING)
+        log_security_event(None, "auth.breach_check.unavailable", {"error_type": type(error).__name__}, level=logging.ERROR)
 
 
 def encrypt_mfa_secret(secret_plaintext):
@@ -3491,6 +3491,10 @@ def user_lock_toggle_view(request, user_id):
 
     return_url = safe_admin_return_url(request)
 
+    # ACL-05: locking or unlocking an account requires a fresh second factor.
+    if not has_fresh_second_factor(request):
+        return redirect_to_reauth(request, return_url)
+
     # Prevent administrators from locking their own account.
     if str(request.user.id) == str(user_id):
         messages.error(request, "You cannot lock your own account.")
@@ -4684,8 +4688,8 @@ def attendance_session_start_view(request, course_id):
         title = form.cleaned_data["title"]
         duration = form.cleaned_data["duration_minutes"]
 
-        # Generate a random 6-character passcode and store only its keyed HMAC-SHA256 digest.
-        raw_passcode = secrets.token_hex(3).upper()
+        # Generate a random 8-character passcode and store only its keyed HMAC-SHA256 digest.
+        raw_passcode = secrets.token_hex(4).upper()
         passcode_hash = hash_attendance_passcode(raw_passcode)
         expires_at = timezone.now() + timezone.timedelta(minutes=duration)
 
@@ -4857,20 +4861,47 @@ def student_checkin_view(request, session_id):
     form = StudentCheckinForm(request.POST or None, initial={"passcode": initial_code})
 
     if request.method == "POST":
+        from django.core.cache import caches
+
+        ratelimit_cache = caches["ratelimit"]
+        fail_key = f"attendance_checkin_fail:{session.id}:{request.user.id}"
+        if int(ratelimit_cache.get(fail_key, 0)) >= 5:
+            log_security_event(
+                request,
+                "attendance.checkin.locked",
+                {"session_id": session.id},
+                logging.WARNING,
+            )
+            messages.error(request, "Too many incorrect passcodes. Check-in is temporarily locked for this session.")
+            return render(request, "kura/attendance/checkin.html", {"form": form, "session": session}, status=429)
+
         if form.is_valid():
             submitted_code = form.cleaned_data["passcode"].strip().upper()
             submitted_hash = hash_attendance_passcode(submitted_code)
 
             # Verify passcode matches using constant-time comparison.
             if not hmac.compare_digest(submitted_hash, session.passcode_hash):
+                attempts = int(ratelimit_cache.get(fail_key, 0)) + 1
+                ratelimit_cache.set(fail_key, attempts, timeout=600)
                 log_security_event(
                     request,
                     "attendance.checkin_failed",
                     {"session_id": session.id, "method": checkin_method, "reason": "bad_passcode"},
                     logging.WARNING,
                 )
+                if attempts >= 5:
+                    log_security_event(
+                        request,
+                        "attendance.checkin.locked",
+                        {"session_id": session.id},
+                        logging.WARNING,
+                    )
+                    messages.error(request, "Too many incorrect passcodes. Check-in is temporarily locked for this session.")
+                    return render(request, "kura/attendance/checkin.html", {"form": form, "session": session}, status=429)
                 messages.error(request, "Invalid attendance passcode.")
                 return render(request, "kura/attendance/checkin.html", {"form": form, "session": session}, status=400)
+
+            ratelimit_cache.delete(fail_key)
 
             # Server sets check-in method: QR_CODE if scanned via query param, otherwise PASSCODE.
             method = checkin_method

@@ -673,3 +673,145 @@ class RLSMissingContextTests(TestCase):
                 self.assertEqual(Grade.objects.count(), 0)
             finally:
                 cursor.execute("RESET ROLE;")
+
+
+class LowAndHousekeepingSecurityTests(TestCase):
+    """Verify section 16 hardening: breach logging, attendance check-in, lock step-up, Coraza, jose, cookies."""
+
+    def setUp(self):
+        caches["ratelimit"].clear()
+
+    def test_breach_check_failure_is_logged_and_allows_password(self):
+        import urllib.error
+        from kura.views import check_breached_password
+
+        class _FailingOpener:
+            def open(self, req, timeout=None):
+                raise urllib.error.URLError("upstream unreachable")
+
+        with (
+            patch("urllib.request.build_opener", return_value=_FailingOpener()),
+            self.assertLogs("kura.security", level="ERROR") as log_ctx,
+        ):
+            check_breached_password("UniquePass!2026#Safe")
+
+        self.assertIn("auth.breach_check.unavailable", "\n".join(log_ctx.output))
+
+    def test_checkin_passcode_is_eight_chars(self):
+        from kura.models import Course, CourseStaff, ModuleAttendanceSession
+
+        instructor = _create_synthetic_user("att.instructor@kura.edu", ["Instructor"])
+        dept = Department.objects.create(name="Att Dept", code="ATT")
+        course = Course.objects.create(
+            department=dept,
+            code="ATT101",
+            title="Attendance Course",
+            semester="1",
+            academic_year=2026,
+            is_published=True,
+            published_by=instructor,
+            published_at=timezone.now(),
+        )
+        CourseStaff.objects.create(course=course, user=instructor, staff_role="lead_instructor")
+        client, _ = create_authenticated_client(instructor)
+        resp = client.post(
+            reverse("kura:attendance_session_start", kwargs={"course_id": course.id}),
+            {"title": "Week 1 Lecture", "duration_minutes": 15},
+        )
+        self.assertEqual(resp.status_code, 302)
+        session = ModuleAttendanceSession.objects.get(course=course, title="Week 1 Lecture")
+        raw_passcode = client.session[f"session_passcode_{session.id}"]
+        self.assertEqual(len(raw_passcode), 8)
+        self.assertRegex(raw_passcode, r"^[0-9A-F]{8}$")
+        nginx_conf = (BASE_DIR / "docker" / "nginx" / "conf.d" / "kura.conf").read_text(encoding="utf-8")
+        self.assertIn("/attendance/[0-9a-f-]+/checkin/?$", nginx_conf)
+        self.assertIn("limit_req zone=login_limit", nginx_conf)
+
+    def test_checkin_locks_after_five_wrong_codes(self):
+        from kura.models import Course, CourseStaff, Enrollment, EnrollmentStatus, ModuleAttendanceSession
+        from kura.views import hash_attendance_passcode
+
+        instructor = _create_synthetic_user("att2.instructor@kura.edu", ["Instructor"])
+        student = _create_synthetic_user("att2.student@kura.edu", ["Student"])
+        dept = Department.objects.create(name="Att2 Dept", code="ATT2")
+        course = Course.objects.create(
+            department=dept,
+            code="ATT201",
+            title="Attendance Course 2",
+            semester="1",
+            academic_year=2026,
+            is_published=True,
+            published_by=instructor,
+            published_at=timezone.now(),
+        )
+        CourseStaff.objects.create(course=course, user=instructor, staff_role="lead_instructor")
+        Enrollment.objects.create(course=course, student=student, status=EnrollmentStatus.ACTIVE)
+        session = ModuleAttendanceSession.objects.create(
+            course=course,
+            created_by=instructor,
+            title="Week 2",
+            passcode_hash=hash_attendance_passcode("ABCD1234"),
+            expires_at=timezone.now() + timezone.timedelta(minutes=20),
+            is_active=True,
+        )
+        student_client, _ = create_authenticated_client(student)
+        url = reverse("kura:student_checkin", kwargs={"session_id": session.id})
+
+        with self.assertLogs("kura.security", level="WARNING") as log_ctx:
+            for i in range(4):
+                r = student_client.post(url, {"passcode": f"0000000{i}"})
+                self.assertEqual(r.status_code, 400)
+            fifth = student_client.post(url, {"passcode": "00000009"})
+            self.assertEqual(fifth.status_code, 429)
+            # Even the real passcode is rejected while locked.
+            sixth = student_client.post(url, {"passcode": "ABCD1234"})
+            self.assertEqual(sixth.status_code, 429)
+
+        self.assertIn("attendance.checkin.locked", "\n".join(log_ctx.output))
+
+    def test_lock_toggle_requires_step_up(self):
+        admin = _create_synthetic_user("lock.admin@kura.edu", ["Admin"])
+        target = _create_synthetic_user("lock.target@kura.edu", ["Instructor"])
+        url = reverse("kura:user_lock_toggle", kwargs={"user_id": target.id})
+
+        stale_client, _ = create_authenticated_client(admin, fresh_mfa=False)
+        resp = stale_client.post(url)
+        self.assertEqual(resp.status_code, 302)
+        self.assertIn(reverse("kura:mfa_reauth"), resp["Location"])
+        target.refresh_from_db()
+        self.assertIsNone(target.locked_until)
+
+        fresh_client, _ = create_authenticated_client(admin, fresh_mfa=True)
+        resp_ok = fresh_client.post(url)
+        self.assertEqual(resp_ok.status_code, 302)
+        target.refresh_from_db()
+        self.assertIsNotNone(target.locked_until)
+
+    @skipIf(
+        not (BASE_DIR / "docker" / "coraza" / "rules.d" / "REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf").exists(),
+        "coraza exclusions missing",
+    )
+    def test_coraza_password_exclusion_is_path_scoped(self):
+        conf = (
+            BASE_DIR / "docker" / "coraza" / "rules.d" / "REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf"
+        ).read_text(encoding="utf-8")
+        self.assertNotIn("SecAction", conf)
+        self.assertIn('SecRule REQUEST_FILENAME "@rx ^/(?:login|password/(?:change|reset)(?:/.*)?)/?$"', conf)
+        self.assertNotIn("nh3", conf)
+
+    def test_jose_shim_is_active(self):
+        import jose.jwt
+
+        self.assertEqual(jose.jwt.encode.__module__, "kura")
+        self.assertEqual(jose.jwt.decode.__module__, "kura")
+
+    def test_python_jose_not_executed(self):
+        import sys
+
+        self.assertIn("jose", sys.modules)
+        self.assertEqual(sys.modules["jose"].__class__.__module__, "kura")
+        self.assertFalse(hasattr(sys.modules["jose"], "__file__"))
+
+    def test_cookie_samesite_is_lax(self):
+        self.assertEqual(settings.SESSION_COOKIE_SAMESITE, "Lax")
+        self.assertEqual(settings.CSRF_COOKIE_SAMESITE, "Lax")

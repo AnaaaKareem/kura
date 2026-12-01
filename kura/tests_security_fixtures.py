@@ -100,7 +100,7 @@ ROUTE_CLASS_MAP = {
     "kura:staff_settings": {"cls": "CLS-03", "methods": ("GET", "POST"), "public": False, "csrf_exempt": False, "fresh_mfa": False, "kw": None},
     "kura:admin_users": {"cls": "CLS-03", "methods": ("GET",), "public": False, "csrf_exempt": False, "fresh_mfa": False, "kw": None},
     "kura:user_deactivate": {"cls": "CLS-03", "methods": ("POST",), "public": False, "csrf_exempt": False, "fresh_mfa": True, "kw": "target_user"},
-    "kura:user_lock_toggle": {"cls": "CLS-03", "methods": ("POST",), "public": False, "csrf_exempt": False, "fresh_mfa": False, "kw": "target_user"},
+    "kura:user_lock_toggle": {"cls": "CLS-03", "methods": ("POST",), "public": False, "csrf_exempt": False, "fresh_mfa": True, "kw": "target_user"},
     "kura:user_roles": {"cls": "CLS-03", "methods": ("GET", "POST"), "public": False, "csrf_exempt": False, "fresh_mfa": True, "kw": "target_user"},
     "kura:admin_user_mfa_reset": {"cls": "CLS-03", "methods": ("GET", "POST"), "public": False, "csrf_exempt": False, "fresh_mfa": True, "kw": "target_user"},
     "kura:admin_sessions": {"cls": "CLS-03", "methods": ("GET",), "public": False, "csrf_exempt": False, "fresh_mfa": False, "kw": None},

@@ -989,7 +989,7 @@ class AttendanceSessionStartForm(SafeTextMixin, forms.Form):
 
 class StudentCheckinForm(SafeTextMixin, forms.Form):
     """
-    Form for students to submit a 6-character check-in passcode.
+    Form for students to submit an 8-character check-in passcode.
     """
 
     passcode = forms.CharField(
@@ -998,7 +998,7 @@ class StudentCheckinForm(SafeTextMixin, forms.Form):
         widget=forms.TextInput(
             attrs={
                 "class": "form-control font-monospace text-center text-uppercase",
-                "placeholder": "e.g. 9B3A7F",
+                "placeholder": "e.g. 9B3A7F12",
                 "autofocus": "autofocus",
             }
         ),

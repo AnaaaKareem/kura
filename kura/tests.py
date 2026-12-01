@@ -1252,6 +1252,7 @@ class AdminStaffAccountsTests(TestCase):
             office_location="B204",
         )
         login_with_session(self.client, self.admin)
+        confirm_second_factor(self.client)
 
         # Lock the account, then check the expiry message and updated list controls.
         response = self.client.post(
