@@ -420,8 +420,8 @@ django-csp==4.0 \
     --hash=sha256:b27010bb702eb20a3dad329178df2b61a2b82d338b70fbdc13c3a3bd28712833 \
     --hash=sha256:d5a0a05463a6b75a4f1fc1828c58c89af8db9364d09fc6e12f122b4d7f3d00dc
     # via -r requirements.txt
-django-mfa2==3.2.0 \
-    --hash=sha256:d052e4e19164029438eef7da5555cf4489f8d7c3cafcd78dd4bc1c545b17a9c6
+django-mfa2==3.2.1 \
+    --hash=sha256:83390a9104b6e20fd2afb9290cdcf8210f041068c644b2f9ee4867128b99af88
     # via -r requirements.txt
 django-otp==1.7.5 \
     --hash=sha256:475d4111e07d61616996f098d08d29884da6397273a11f53c1b8e8c75d27e1dc \
