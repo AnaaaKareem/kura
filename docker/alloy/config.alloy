@@ -85,7 +85,7 @@ loki.source.file "cron_logs" {
 // Labelled service="auth" for the SSH alert rules.
 // Grafana's own login log needs no extra source: it arrives through the Docker source above as service="grafana".
 local.file_match "auth_log" {
-  path_targets = [{ "__path__" = "/host/root/var/log/auth.log", "service" = "auth" }]
+  path_targets = [{ "__path__" = "/host/var/log/auth.log", "service" = "auth" }]
 }
 
 loki.source.file "auth_log" {
@@ -404,7 +404,6 @@ prometheus.scrape "crowdsec" {
 prometheus.exporter.unix "host" {
   procfs_path = "/host/proc"
   sysfs_path  = "/host/sys"
-  rootfs_path = "/host/root"
 
   // The textfile collector is not on by default: switch it on for the .prom files.
   enable_collectors = ["textfile"]

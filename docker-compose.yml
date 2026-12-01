@@ -664,7 +664,7 @@ services:
     restart: unless-stopped
     command:
       - run
-      - --server.http.listen-addr=0.0.0.0:12345
+      - --server.http.listen-addr=127.0.0.1:12345
       - --storage.path=/var/lib/alloy/data
       - /etc/alloy/config.alloy
     environment:
@@ -691,7 +691,8 @@ services:
       # Host CPU, memory, disk and network figures, read-only (WP3).
       - /proc:/host/proc:ro
       - /sys:/host/sys:ro
-      - /:/host/root:ro
+      # Read-only /var/log mount for SSH auth.log alerts without exposing the host root filesystem.
+      - /var/log:/host/var/log:ro
     # Group 4 is "adm" on Ubuntu: lets Alloy read /var/log/auth.log (root:adm, mode 640) through the read-only host mount, for the SSH login alerts.
     group_add:
       - "4"

@@ -446,37 +446,54 @@ cmd_vault_init() {
         return 0
     fi
 
-    # 1. Initialise with one unseal key.
-    # Vault returns JSON; we pick out the unseal key and the root token with grep (no extra tools needed on the host).
-    say "[1/9] Initialising Vault..."
-    INIT_JSON=$(vault_cli operator init -key-shares=1 -key-threshold=1 -format=json)
-    UNSEAL_KEY=$(echo "$INIT_JSON" | grep -A1 '"unseal_keys_b64"' | tail -n 1 | tr -d ' ",')
-    ROOT_TOKEN=$(echo "$INIT_JSON" | grep '"root_token"' | cut -d'"' -f4)
-    if [ -z "$UNSEAL_KEY" ] || [ -z "$ROOT_TOKEN" ]; then
-        echo "Could not read the unseal key or root token from Vault's answer." >&2
-        echo "Vault's answer was:" >&2
-        echo "$INIT_JSON" >&2
+    # 1. Initialise Vault with configurable key shares and threshold.
+    # Production defaults to 5 shares / threshold 3; demo mode defaults to 1/1.
+    if [ "${KURA_ENV:-development}" = "production" ]; then
+        KEY_SHARES="${VAULT_KEY_SHARES:-5}"
+        KEY_THRESHOLD="${VAULT_KEY_THRESHOLD:-3}"
+    else
+        KEY_SHARES="${VAULT_KEY_SHARES:-1}"
+        KEY_THRESHOLD="${VAULT_KEY_THRESHOLD:-1}"
+    fi
+    if [ "$KEY_SHARES" = "1" ] && [ "$KEY_THRESHOLD" = "1" ]; then
+        say "Notice: using demo Vault key settings (1 share, threshold 1). Set KURA_ENV=production or VAULT_KEY_SHARES/VAULT_KEY_THRESHOLD for split keys."
+    fi
+    say "[1/9] Initialising Vault (shares=$KEY_SHARES, threshold=$KEY_THRESHOLD)..."
+    INIT_JSON=$(vault_cli operator init -key-shares="$KEY_SHARES" -key-threshold="$KEY_THRESHOLD" -format=json)
+    mapfile -t UNSEAL_KEYS < <(printf '%s' "$INIT_JSON" | python3 -c 'import json, sys; data = json.load(sys.stdin); print("\n".join(data.get("unseal_keys_b64", [])))')
+    ROOT_TOKEN=$(printf '%s' "$INIT_JSON" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("root_token", ""))')
+    if [ "${#UNSEAL_KEYS[@]}" -lt "$KEY_THRESHOLD" ] || [ -z "$ROOT_TOKEN" ]; then
+        echo "Could not read the unseal key(s) or root token from Vault's answer." >&2
         exit 1
     fi
 
-    # Show the unseal key straight away.
-    # If any later step fails, the key is already on screen: without it, this Vault could never be opened again.
+    # Show the unseal key(s) straight away.
+    # If any later step fails, the keys are already on screen: without them, this Vault could never be opened again.
     echo ""
     echo "=============================================================================="
-    echo " UNSEAL KEY (shown only this once, NOT saved anywhere). Store it in your"
-    echo " password manager now:"
+    echo " UNSEAL KEY(S) (shown only this once, NOT saved anywhere). Store them in your"
+    echo " password manager now ($KEY_THRESHOLD of $KEY_SHARES required to unseal):"
     echo ""
-    echo "     $UNSEAL_KEY"
+    for i in "${!UNSEAL_KEYS[@]}"; do
+        echo "     Key $((i + 1)): ${UNSEAL_KEYS[$i]}"
+    done
     echo "=============================================================================="
     echo ""
+    if [ -t 1 ]; then
+        printf "Press Enter once you have stored the unseal key(s) to clear the screen... "
+        read -r _
+        clear
+    fi
 
     # If a later step fails, also show the root token, so the remaining steps can be finished by hand.
     # On success the token is revoked and never shown.
     trap show_root_token_on_failure EXIT
 
-    # 2. Unseal by writing the key to Vault's unseal endpoint. "key=-" makes the vault tool read the key from standard input instead of the command line, so the key does not appear in the container's process list.
+    # 2. Unseal by writing each required key share to Vault's unseal endpoint via stdin.
     say "[2/9] Unsealing Vault..."
-    printf '%s' "$UNSEAL_KEY" | vault_cli write sys/unseal key=- > /dev/null
+    for ((i = 0; i < KEY_THRESHOLD; i++)); do
+        printf '%s' "${UNSEAL_KEYS[$i]}" | vault_cli write sys/unseal key=- > /dev/null
+    done
 
     # 3. Audit log: one JSON line per request on the container output.
     # Vault replaces secret values with HMAC hashes before writing them.
@@ -662,6 +679,8 @@ show_root_token_on_failure() {
 
 # Obtain a short-lived root token by prompting for the Vault unseal key.
 # Always sets an EXIT trap to revoke the temporary root token.
+# Root token recovery uses "vault operator generate-root" only after temporarily
+# enabling it in docker/vault/config/vault.hcl and restarting Vault.
 obtain_temp_root_token() {
     printf "Unseal key (input hidden): "
     stty -echo 2>/dev/null || true

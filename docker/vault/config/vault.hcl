@@ -38,7 +38,3 @@ telemetry {
   prometheus_retention_time = "30s"
   disable_hostname          = true
 }
-
-# Allow "vault operator generate-root" (needs the unseal key).
-# Vault 2.x turned it off by default.
-enable_unauthenticated_access = ["generate-root"]

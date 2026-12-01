@@ -133,6 +133,51 @@ class ComposeSecurityTests(SimpleTestCase):
 
         self.assertEqual(settings.MFA_FIDO2_USER_VERIFICATION, UserVerificationRequirement.REQUIRED)
 
+    @skipIf(not (BASE_DIR / "docker" / "crowdsec" / "parsers" / "kura-whitelist.yaml").exists(), "whitelist missing")
+    def test_crowdsec_whitelist_is_narrow(self):
+        data = yaml.safe_load(
+            (BASE_DIR / "docker" / "crowdsec" / "parsers" / "kura-whitelist.yaml").read_text(encoding="utf-8")
+        )
+        cidrs = data["whitelist"]["cidr"]
+        self.assertNotIn("172.16.0.0/12", cidrs)
+        self.assertNotIn("127.0.0.0/8", cidrs)
+        self.assertIn("127.0.0.1/32", cidrs)
+        self.assertIn("172.28.0.0/16", cidrs)
+
+    @skipIf(not (BASE_DIR / "docker" / "vault" / "config" / "vault.hcl").exists(), "vault.hcl missing")
+    def test_vault_hcl_has_no_unauthenticated_generate_root(self):
+        hcl = (BASE_DIR / "docker" / "vault" / "config" / "vault.hcl").read_text(encoding="utf-8")
+        self.assertNotIn("enable_unauthenticated_access", hcl)
+        self.assertNotIn("generate-root", hcl)
+
+    @skipIf(not (BASE_DIR / "setup.sh").exists(), "setup.sh missing")
+    def test_setup_script_supports_multiple_key_shares(self):
+        setup_text = (BASE_DIR / "setup.sh").read_text(encoding="utf-8")
+        self.assertIn("VAULT_KEY_SHARES", setup_text)
+        self.assertIn("VAULT_KEY_THRESHOLD", setup_text)
+        self.assertNotIn("-key-shares=1", setup_text)
+
+    @skipIf(not (BASE_DIR / "docker-compose.yml").exists(), "docker-compose.yml missing")
+    def test_alloy_does_not_mount_host_root(self):
+        compose = _load_compose()
+        alloy = compose["services"]["alloy"]
+        volumes = alloy.get("volumes") or []
+        for vol in volumes:
+            vol_str = vol if isinstance(vol, str) else f"{vol.get('source', '')}:{vol.get('target', '')}"
+            source = vol_str.split(":", 1)[0]
+            self.assertNotEqual(source, "/", f"Alloy must not mount host root: {vol_str}")
+            self.assertNotIn("/host/root", vol_str)
+        cmd = alloy.get("command") or []
+        self.assertNotIn("--server.http.listen-addr=0.0.0.0:12345", cmd)
+        self.assertIn("--server.http.listen-addr=127.0.0.1:12345", cmd)
+
+    @skipIf(not (BASE_DIR / "docker-compose.yml").exists(), "docker-compose.yml missing")
+    def test_docker_proxy_denies_post_and_exec(self):
+        compose = _load_compose()
+        env = compose["services"]["docker-api-proxy"]["environment"]
+        self.assertEqual(str(env.get("POST")), "0")
+        self.assertEqual(str(env.get("EXEC")), "0")
+
 
 ACTIVATION_LINK_RE = re.compile(r"/password/reset/([A-Za-z0-9_-]+)/")
 STRONG_TEST_PASSWORD = "KuraReview!2026#SecurePass"
