@@ -5,7 +5,7 @@ argon2-cffi==25.1.0
 django-axes==9.1.0
 django-otp==1.7.5
 qrcode==8.2
-nh3==0.3.7
+nh3==0.3.8
 markdown-it-py==4.2.0
 python-magic==0.4.27
 django-csp==4.0
