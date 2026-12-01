@@ -2,7 +2,6 @@
 [Unit]
 Description=Kura host nftables firewall
 After=network-pre.target docker.service
-Before=network.target
 
 # Keep the rules in the kernel after the nft command exits.
 [Service]

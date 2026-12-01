@@ -202,6 +202,12 @@ class ComposeSecurityTests(SimpleTestCase):
         self.assertFalse(hasattr(vault_secrets, "get_migrator_key"))
         self.assertFalse(hasattr(vault_secrets, "MIGRATOR_KEY_PATH"))
 
+    @skipIf(not (BASE_DIR / "docker" / "nftables" / "kura-firewall.service").exists(), "firewall unit missing")
+    def test_firewall_unit_does_not_order_before_network_target(self):
+        unit = (BASE_DIR / "docker" / "nftables" / "kura-firewall.service").read_text(encoding="utf-8")
+        self.assertNotIn("Before=network.target", unit)
+        self.assertIn("After=network-pre.target docker.service", unit)
+
 
 ACTIVATION_LINK_RE = re.compile(r"/password/reset/([A-Za-z0-9_-]+)/")
 STRONG_TEST_PASSWORD = "KuraReview!2026#SecurePass"
@@ -606,3 +612,64 @@ class ResultReleaseAndGradeChangeTests(TestCase):
             status=GradeStatus.RELEASED,
         )
         self.assertEqual(calculate_student_course_score(self.course, self.student_graded), Decimal("90.00"))
+
+
+class RLSMissingContextTests(TestCase):
+    """Verify PostgreSQL RLS returns zero rows when session variables are unset."""
+
+    def test_missing_rls_user_id_returns_no_rows(self):
+        from decimal import Decimal
+        from django.db import connection
+        from kura.models import (
+            Assessment,
+            AssessmentAttempt,
+            AttemptStatus,
+            Course,
+            Grade,
+            GradeStatus,
+        )
+
+        instructor = _create_synthetic_user("rls.instructor@kura.edu", ["Instructor"])
+        student = _create_synthetic_user("rls.student@kura.edu", ["Student"])
+        dept = Department.objects.create(name="RLS Dept", code="RLS")
+        course = Course.objects.create(
+            department=dept,
+            code="RLS101",
+            title="RLS Course",
+            semester="1",
+            academic_year=2026,
+        )
+        now = timezone.now()
+        assessment = Assessment.objects.create(
+            course=course,
+            title="RLS CW",
+            max_score=Decimal("100.00"),
+            opens_at=now - timezone.timedelta(days=2),
+            due_date=now - timezone.timedelta(days=1),
+            created_by=instructor,
+        )
+        attempt = AssessmentAttempt.objects.create(
+            assessment=assessment,
+            student=student,
+            attempt_no=1,
+            status=AttemptStatus.REQUIRES_MANUAL_GRADING,
+            submitted_at=now - timezone.timedelta(days=1),
+            ip_address="127.0.0.1",
+        )
+        Grade.objects.create(
+            assessment=assessment,
+            student=student,
+            attempt=attempt,
+            score=Decimal("85.00"),
+            status=GradeStatus.RELEASED,
+        )
+        self.assertGreater(Grade.objects.count(), 0)
+
+        with connection.cursor() as cursor:
+            cursor.execute("SET ROLE kura_app;")
+            try:
+                cursor.execute("RESET kura.current_user_id;")
+                cursor.execute("RESET kura.service_role;")
+                self.assertEqual(Grade.objects.count(), 0)
+            finally:
+                cursor.execute("RESET ROLE;")
