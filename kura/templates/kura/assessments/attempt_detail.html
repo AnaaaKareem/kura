@@ -43,7 +43,12 @@
                     </div>
                     <div>
                         <dt class="text-uppercase small fw-semibold text-body-secondary">Submitted</dt>
-                        <dd class="fw-semibold text-nowrap mt-1">{{ attempt.submitted_at|date:"j M Y, H:i:s"|default:"Not submitted" }}</dd>
+                        <dd class="fw-semibold text-nowrap mt-1">
+                            {{ attempt.submitted_at|date:"j M Y, H:i:s"|default:"Not submitted" }}
+                            {% if attempt.late_by_seconds > 0 %}
+                            <span class="badge text-bg-warning ms-1">Late by {{ attempt.late_by_display }}</span>
+                            {% endif %}
+                        </dd>
                     </div>
                     <div>
                         <dt class="text-uppercase small fw-semibold text-body-secondary">Network address</dt>

@@ -111,7 +111,12 @@
                                     {% include "kura/_status_badge.html" with kind="attempt" value=attempt.status %}
                                 </td>
                                 <td class="small text-body-secondary text-nowrap">{{ attempt.started_at|date:"j M Y, H:i" }}</td>
-                                <td class="small text-body-secondary text-nowrap">{{ attempt.submitted_at|date:"j M Y, H:i"|default:"-" }}</td>
+                                <td class="small text-body-secondary text-nowrap">
+                                    {{ attempt.submitted_at|date:"j M Y, H:i"|default:"-" }}
+                                    {% if attempt.late_by_seconds > 0 %}
+                                    <span class="badge text-bg-warning ms-1">Late by {{ attempt.late_by_display }}</span>
+                                    {% endif %}
+                                </td>
                                 <td class="text-end">
                                     <div class="d-inline-flex align-items-center justify-content-end gap-1">
                                         {% if attempt.status == 'In_Progress' and not is_staff %}

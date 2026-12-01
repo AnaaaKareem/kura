@@ -100,7 +100,7 @@ ROUTE_CLASS_MAP = {
     "kura:staff_settings": {"cls": "CLS-03", "methods": ("GET", "POST"), "public": False, "csrf_exempt": False, "fresh_mfa": False, "kw": None},
     "kura:admin_users": {"cls": "CLS-03", "methods": ("GET",), "public": False, "csrf_exempt": False, "fresh_mfa": False, "kw": None},
     "kura:user_deactivate": {"cls": "CLS-03", "methods": ("POST",), "public": False, "csrf_exempt": False, "fresh_mfa": True, "kw": "target_user"},
-    "kura:user_lock_toggle": {"cls": "CLS-03", "methods": ("POST",), "public": False, "csrf_exempt": False, "fresh_mfa": False, "kw": "target_user"},
+    "kura:user_lock_toggle": {"cls": "CLS-03", "methods": ("POST",), "public": False, "csrf_exempt": False, "fresh_mfa": True, "kw": "target_user"},
     "kura:user_roles": {"cls": "CLS-03", "methods": ("GET", "POST"), "public": False, "csrf_exempt": False, "fresh_mfa": True, "kw": "target_user"},
     "kura:admin_user_mfa_reset": {"cls": "CLS-03", "methods": ("GET", "POST"), "public": False, "csrf_exempt": False, "fresh_mfa": True, "kw": "target_user"},
     "kura:admin_sessions": {"cls": "CLS-03", "methods": ("GET",), "public": False, "csrf_exempt": False, "fresh_mfa": False, "kw": None},
@@ -167,7 +167,7 @@ ROUTE_CLASS_MAP = {
     "kura:grade_change_request_create": {"cls": "CLS-08", "methods": ("GET", "POST"), "public": False, "csrf_exempt": False, "fresh_mfa": False, "kw": "grade_released"},
     "kura:grade_change_request_review": {"cls": "CLS-08", "methods": ("GET", "POST"), "public": False, "csrf_exempt": False, "fresh_mfa": True, "kw": "change_request_pending"},
     "kura:course_result_calculate": {"cls": "CLS-08", "methods": ("POST",), "public": False, "csrf_exempt": False, "fresh_mfa": False, "kw": "course_a1"},
-    "kura:course_result_release": {"cls": "CLS-08", "methods": ("POST",), "public": False, "csrf_exempt": False, "fresh_mfa": True, "kw": "course_a1"},
+    "kura:course_result_release": {"cls": "CLS-08", "methods": ("GET", "POST"), "public": False, "csrf_exempt": False, "fresh_mfa": True, "kw": "course_a1"},
     "kura:student_transcript": {"cls": "CLS-08", "methods": ("GET",), "public": False, "csrf_exempt": False, "fresh_mfa": False, "kw": None},
 }
 

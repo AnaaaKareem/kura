@@ -322,7 +322,8 @@ class RowLevelSecurityMiddleware:
                     # Use set_config(..., false) for session-wide SET with psycopg 3 bound parameters.
                     cursor.execute("SELECT set_config('kura.current_user_id', %s, false);", [str(request.user.id)])
             except Exception as error:
-                # Fail closed: stop the request here so no view runs without the row-level security user id set.
+                # Migration 0022 makes a missing kura.current_user_id return no rows;
+                # stop the request here as well so no view runs without RLS context.
                 log_security_event(
                     request,
                     "rls.context_failed",

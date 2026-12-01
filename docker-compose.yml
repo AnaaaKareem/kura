@@ -20,9 +20,6 @@ services:
     container_name: kura-db
     restart: unless-stopped
     # Database stays on the internal backend network; never publish 5432 on host interfaces.
-    # For temporary local debugging only (never commit uncommented):
-    # ports:
-    #   - "127.0.0.1:5432:5432"
     read_only: true
     # Writable in-memory RAM partitions: temp files, PostgreSQL Unix sockets (used by the health check and pgBackRest), and pgBackRest log files.
     tmpfs:
@@ -128,15 +125,6 @@ services:
       - ./certs/internal/ca.crt:/certs/internal/ca.crt:ro
       - ./certs/internal/web.crt:/certs/internal/web.crt:ro
       - ./certs/internal/web.key:/certs/internal/web.key:ro
-      # Migration key (readable only by root and group 10002). Used only at start-up,
-      # then Gunicorn runs without that group and can never read it.
-      - ./certs/internal/migrator.crt:/certs/internal/migrator.crt:ro
-      - ./certs/internal/migrator.key:/certs/internal/migrator.key:ro
-      # Bind-mount application source so security fixes (kura/__init__.py jose shim,
-      # kura/logging_utils.py RedactSecretsFilter) take effect without rebuilding the image.
-      # In production, these changes are baked into the image at build time.
-      - ./kura:/app/kura:ro
-      - ./config:/app/config:ro
     # app: only the WAF can reach Django, so the WAF cannot be bypassed.
     # backend: so Django can reach PostgreSQL and Vault.
     # clamav: internal network shared only with ClamAV (INSTREAM is plain TCP; CFG-06).
@@ -667,7 +655,7 @@ services:
     restart: unless-stopped
     command:
       - run
-      - --server.http.listen-addr=0.0.0.0:12345
+      - --server.http.listen-addr=127.0.0.1:12345
       - --storage.path=/var/lib/alloy/data
       - /etc/alloy/config.alloy
     environment:
@@ -694,7 +682,8 @@ services:
       # Host CPU, memory, disk and network figures, read-only (WP3).
       - /proc:/host/proc:ro
       - /sys:/host/sys:ro
-      - /:/host/root:ro
+      # Read-only /var/log mount for SSH auth.log alerts without exposing the host root filesystem.
+      - /var/log:/host/var/log:ro
     # Group 4 is "adm" on Ubuntu: lets Alloy read /var/log/auth.log (root:adm, mode 640) through the read-only host mount, for the SSH login alerts.
     group_add:
       - "4"
@@ -950,6 +939,9 @@ networks:
   backend:
     driver: bridge
     internal: true
+    ipam:
+      config:
+        - subnet: 172.28.20.0/24
   observability:
     driver: bridge
   # Only the Docker API proxy, Alloy and CrowdSec may reach this internal network.

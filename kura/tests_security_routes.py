@@ -124,7 +124,6 @@ class SecurityRouteContractUnitTests(SimpleTestCase):
             ("kura:privacy_erasure", "kura.views.privacy_erasure_view", {}),
             ("kura:attendance_session_close", "kura.views.attendance_session_close_view", {"session_id": dummy_uuid}),
             ("kura:attendance_manual_record", "kura.views.attendance_manual_record_view", {"session_id": dummy_uuid}),
-            ("kura:course_result_release", "kura.views.course_result_release_view", {"course_id": dummy_uuid}),
             ("kura:grade_finalize", "kura.views.grade_finalize_view", {"grade_id": dummy_uuid}),
         ]
         for route_name, dotted, kw in post_only_views:

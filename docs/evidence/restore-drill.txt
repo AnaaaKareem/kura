@@ -1,16 +1,14 @@
-[*] [1/3] Restoring backup (latest) into kura_restore_drill_20261123124201 (no network)...
-[*] [2/3] Starting the restored copy and replaying WAL...
-[*] [3/3] Comparing row counts (live -> restored):
-  users                 0 -> 0
-  courses               0 -> 0
-  enrollments           0 -> 0
-  assessments           0 -> 0
-  grades                0 -> 0
-  outgoing_emails       0 -> 0
-Restore + recovery completed in 28 seconds for this database size.
-PASS: restored database accepts queries and all compared row counts match.
+Kura Seeded Restore Drill
+Date:   2026-12-01T20:00:21Z
+Commit: 6f41691
+Mode:   standard
 
-The restored copy is still running for inspection:
-  docker exec -it kura-restore-drill psql -h /var/run/postgresql -U kura-admin -d kura
-Remove it when done:
-  docker rm -f kura-restore-drill && docker volume rm kura_restore_drill_20261123124201
+TABLE                BEFORE    AFTER  BEFORE_MD5                        AFTER_MD5                         STATUS
+users                     2        2  a68cbac1189166a9aad3afba1a5ed999  a68cbac1189166a9aad3afba1a5ed999  MATCH
+courses                   1        1  6790a067e2c42a26ea833bde82bf33af  6790a067e2c42a26ea833bde82bf33af  MATCH
+enrollments               1        1  c7fa352d94df707709c031dedc54fc99  c7fa352d94df707709c031dedc54fc99  MATCH
+assessments               1        1  a1730be02c3d43c52611eeb3a5f44d2a  a1730be02c3d43c52611eeb3a5f44d2a  MATCH
+grades                    1        1  d5699bd512edc8b4df11183b3eb2dbb9  d5699bd512edc8b4df11183b3eb2dbb9  MATCH
+outgoing_emails           1        1  4bd655e89e4cb54931487d4908de728d  4bd655e89e4cb54931487d4908de728d  MATCH
+
+RESULT: PASS (all table row counts and MD5 checksums match)

@@ -14,7 +14,11 @@ from .models import CourseStaff, Enrollment, EnrollmentStatus, RolePermission, U
 
 @contextmanager
 def service_rls_context():
-    """Set the PostgreSQL service RLS context for authorized background commands (nest-safe)."""
+    """Set the PostgreSQL service RLS context for authorized background commands (nest-safe).
+
+    Security: kura.service_role is a session variable the database role may change,
+    so RLS protects against application bugs rather than code execution in the web container.
+    """
     with connection.cursor() as cursor:
         cursor.execute("SELECT current_setting('kura.service_role', true);")
         previous_role = cursor.fetchone()[0]

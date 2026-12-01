@@ -31,7 +31,9 @@ class Command(BaseCommand):
                     if attempt.status != AttemptStatus.IN_PROGRESS or attempt.assessment.due_date >= timezone.now():
                         continue
                     # An empty attempt is still sealed, with a hash and signature over no files, so it goes to the marker as a signed non-submission record.
-                    attempt.submitted_at = attempt.assessment.due_date
+                    finalized_at = timezone.now()
+                    attempt.submitted_at = finalized_at
+                    attempt.late_by_seconds = max(0, int((finalized_at - attempt.assessment.due_date).total_seconds()))
                     attempt.status = AttemptStatus.REQUIRES_MANUAL_GRADING
                     attempt.submission_hash = compute_submission_hash(attempt)
                     attempt.submission_signature = sign_payload(build_submission_payload(attempt))

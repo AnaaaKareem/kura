@@ -208,7 +208,7 @@ def check_breached_password(password):
                     )
     except OSError as error:
         # Preserve the existing fail-open behavior without logging a password or hash.
-        log_security_event(None, "auth.breach_check.unavailable", {"error_type": type(error).__name__}, level=logging.WARNING)
+        log_security_event(None, "auth.breach_check.unavailable", {"error_type": type(error).__name__}, level=logging.ERROR)
 
 
 def encrypt_mfa_secret(secret_plaintext):
@@ -3244,8 +3244,8 @@ def staff_create_view(request):
             # Create user account requiring password rotation on first login.
             new_user = User.objects.create_user(
                 email=email,
-                # Nobody ever sees this random password. The user sets their own through the emailed link.
-                password=secrets.token_urlsafe(32),
+                # Leave the initial password unusable until the user sets one via the emailed link.
+                password=None,
                 first_name=first_name,
                 last_name=last_name,
                 must_change_password=True,
@@ -3491,6 +3491,10 @@ def user_lock_toggle_view(request, user_id):
 
     return_url = safe_admin_return_url(request)
 
+    # ACL-05: locking or unlocking an account requires a fresh second factor.
+    if not has_fresh_second_factor(request):
+        return redirect_to_reauth(request, return_url)
+
     # Prevent administrators from locking their own account.
     if str(request.user.id) == str(user_id):
         messages.error(request, "You cannot lock your own account.")
@@ -3646,8 +3650,8 @@ def student_create_view(request):
         with transaction.atomic():
             new_user = User.objects.create_user(
                 email=email,
-                # Nobody ever sees this random password. The user sets their own through the emailed link.
-                password=secrets.token_urlsafe(32),
+                # Leave the initial password unusable until the user sets one via the emailed link.
+                password=None,
                 first_name=first_name,
                 last_name=last_name,
                 must_change_password=True,
@@ -4684,8 +4688,8 @@ def attendance_session_start_view(request, course_id):
         title = form.cleaned_data["title"]
         duration = form.cleaned_data["duration_minutes"]
 
-        # Generate a random 6-character passcode and store only its keyed HMAC-SHA256 digest.
-        raw_passcode = secrets.token_hex(3).upper()
+        # Generate a random 8-character passcode and store only its keyed HMAC-SHA256 digest.
+        raw_passcode = secrets.token_hex(4).upper()
         passcode_hash = hash_attendance_passcode(raw_passcode)
         expires_at = timezone.now() + timezone.timedelta(minutes=duration)
 
@@ -4857,20 +4861,47 @@ def student_checkin_view(request, session_id):
     form = StudentCheckinForm(request.POST or None, initial={"passcode": initial_code})
 
     if request.method == "POST":
+        from django.core.cache import caches
+
+        ratelimit_cache = caches["ratelimit"]
+        fail_key = f"attendance_checkin_fail:{session.id}:{request.user.id}"
+        if int(ratelimit_cache.get(fail_key, 0)) >= 5:
+            log_security_event(
+                request,
+                "attendance.checkin.locked",
+                {"session_id": session.id},
+                logging.WARNING,
+            )
+            messages.error(request, "Too many incorrect passcodes. Check-in is temporarily locked for this session.")
+            return render(request, "kura/attendance/checkin.html", {"form": form, "session": session}, status=429)
+
         if form.is_valid():
             submitted_code = form.cleaned_data["passcode"].strip().upper()
             submitted_hash = hash_attendance_passcode(submitted_code)
 
             # Verify passcode matches using constant-time comparison.
             if not hmac.compare_digest(submitted_hash, session.passcode_hash):
+                attempts = int(ratelimit_cache.get(fail_key, 0)) + 1
+                ratelimit_cache.set(fail_key, attempts, timeout=600)
                 log_security_event(
                     request,
                     "attendance.checkin_failed",
                     {"session_id": session.id, "method": checkin_method, "reason": "bad_passcode"},
                     logging.WARNING,
                 )
+                if attempts >= 5:
+                    log_security_event(
+                        request,
+                        "attendance.checkin.locked",
+                        {"session_id": session.id},
+                        logging.WARNING,
+                    )
+                    messages.error(request, "Too many incorrect passcodes. Check-in is temporarily locked for this session.")
+                    return render(request, "kura/attendance/checkin.html", {"form": form, "session": session}, status=429)
                 messages.error(request, "Invalid attendance passcode.")
                 return render(request, "kura/attendance/checkin.html", {"form": form, "session": session}, status=400)
+
+            ratelimit_cache.delete(fail_key)
 
             # Server sets check-in method: QR_CODE if scanned via query param, otherwise PASSCODE.
             method = checkin_method
@@ -5650,7 +5681,8 @@ def assessment_submit_view(request, attempt_id):
             return redirect("kura:assessment_take", attempt_id=attempt.id)
 
         # Seal the attempt, its SHA-256 hash, and its asymmetric signature together inside atomic().
-        attempt.submitted_at = min(timezone.now(), attempt.assessment.due_date)
+        attempt.submitted_at = timezone.now()
+        attempt.late_by_seconds = max(0, int((attempt.submitted_at - attempt.assessment.due_date).total_seconds()))
         attempt.status = AttemptStatus.REQUIRES_MANUAL_GRADING
         attempt.submission_hash = compute_submission_hash(attempt)
         attempt.submission_signature = sign_payload(build_submission_payload(attempt))
@@ -5664,6 +5696,10 @@ def assessment_submit_view(request, attempt_id):
             "",
             f"Kura received your submission for: {attempt.assessment.title}",
             f"Submitted at: {timezone.localtime(attempt.submitted_at).strftime('%d %b %Y, %H:%M:%S')}",
+        ]
+        if attempt.late_by_seconds > 0:
+            receipt_lines.append(f"Late by: {attempt.late_by_display}")
+        receipt_lines += [
             f"Submission integrity hash (SHA-256): {attempt.submission_hash}",
             f"Submission signature: {attempt.submission_signature}",
             f"Verify public key: {receipt_verify_url}",
@@ -6219,7 +6255,11 @@ def grade_change_request_create_view(request, grade_id):
         messages.warning(request, "A pending change request already exists for this grade.")
         return redirect("kura:course_grades", course_id=course.id)
 
-    form = GradeChangeRequestForm(request.POST or None, initial={"proposed_score": grade.score})
+    form = GradeChangeRequestForm(
+        request.POST or None,
+        max_score=getattr(grade.assessment, "max_score", None),
+        initial={"proposed_score": grade.score},
+    )
 
     if request.method == "POST" and form.is_valid():
         proposed = form.cleaned_data["proposed_score"]
@@ -6307,10 +6347,24 @@ def grade_change_request_review_view(request, request_id):
         with transaction.atomic():
             # Lock and require status=PENDING inside atomic() so a decided request cannot be re-decided (M1).
             change_request = get_object_or_404(
-                GradeChangeRequest.objects.select_for_update().select_related("grade", "requested_by"),
+                GradeChangeRequest.objects.select_for_update().select_related("grade__assessment", "requested_by"),
                 id=request_id,
                 status=ChangeRequestStatus.PENDING,
             )
+            if decision == ChangeRequestStatus.APPROVED:
+                try:
+                    change_request.clean()
+                except ValidationError:
+                    messages.error(
+                        request,
+                        f"Proposed score exceeds the assessment maximum ({change_request.grade.assessment.max_score}).",
+                    )
+                    return render(
+                        request,
+                        "kura/grades/change_request_review.html",
+                        {"form": form, "change_request": change_request},
+                        status=400,
+                    )
             change_request.status = decision
             change_request.reviewed_by = request.user
             change_request.review_note = review_note
@@ -6397,10 +6451,13 @@ def calculate_student_course_score(course, student):
         ).select_related("assessment")
     )
     if not released_grades:
-        return Decimal("0.00")
+        return None
 
-    # Average of score / maximum score, as a percentage.
-    total_pct = sum((g.score / g.assessment.max_score * 100) for g in released_grades)
+    # Clamp each grade percentage to 100 before averaging so one inflated score cannot mask others.
+    total_pct = sum(
+        min(Decimal("100"), (g.score / g.assessment.max_score) * Decimal("100"))
+        for g in released_grades
+    )
     average = total_pct / len(released_grades)
     return min(Decimal("100.00"), max(Decimal("0.00"), average.quantize(Decimal("0.01"))))
 
@@ -6440,6 +6497,8 @@ def course_result_calculate_view(request, course_id):
             if CourseResult.objects.filter(course=course, student=student, status=GradeStatus.RELEASED).exists():
                 continue
             final_val = calculate_student_course_score(course, student)
+            if final_val is None:
+                continue
 
             CourseResult.objects.update_or_create(
                 course=course,
@@ -6471,13 +6530,29 @@ def course_result_release_view(request, course_id):
     if not can_access_learning_records(request.user):
         raise PermissionDenied
 
-    if request.method != "POST":
-        return HttpResponseNotAllowed(["POST"])
+    if request.method not in ("GET", "POST"):
+        return HttpResponseNotAllowed(["GET", "POST"])
 
     course = get_object_or_404(Course, id=course_id)
 
     if not can_release_grades(request.user, course):
         raise PermissionDenied
+
+    if request.method == "GET":
+        enrollments = Enrollment.objects.filter(course=course, status=EnrollmentStatus.ACTIVE).select_related("student")
+        pending_releases = []
+        for enr in enrollments:
+            if CourseResult.objects.filter(course=course, student=enr.student, status=GradeStatus.RELEASED).exists():
+                continue
+            score = calculate_student_course_score(course, enr.student)
+            if score is None:
+                continue
+            pending_releases.append({"student": enr.student, "final_score": score})
+        return render(
+            request,
+            "kura/grades/course_result_release_confirm.html",
+            {"course": course, "pending_releases": pending_releases},
+        )
 
     # ACL-05: releasing a whole course's results needs a fresh second factor, the same as releasing a single grade.
     if not has_fresh_second_factor(request):
@@ -6488,24 +6563,38 @@ def course_result_release_view(request, course_id):
         Course.objects.select_for_update().get(id=course.id)
         # Recalculate drafts so grades released since the last calculation are included.
         enrollments = Enrollment.objects.filter(course=course, status=EnrollmentStatus.ACTIVE).select_related("student")
+        eligible_student_ids = []
         for enr in enrollments:
             # Released results are already on transcripts and must never be overwritten.
             if CourseResult.objects.filter(course=course, student=enr.student, status=GradeStatus.RELEASED).exists():
                 continue
+            score = calculate_student_course_score(course, enr.student)
+            if score is None:
+                continue
+            eligible_student_ids.append(enr.student_id)
             CourseResult.objects.update_or_create(
                 course=course,
                 student=enr.student,
                 defaults={
-                    "final_score": calculate_student_course_score(course, enr.student),
+                    "final_score": score,
                     "status": GradeStatus.DRAFT,
                 },
             )
         now = timezone.now()
-        released_count = CourseResult.objects.filter(course=course).exclude(status=GradeStatus.RELEASED).update(
-            status=GradeStatus.RELEASED,
-            finalized_by=request.user,
-            finalized_at=now,
-            released_at=now,
+        released_count = (
+            CourseResult.objects.filter(
+                course=course,
+                student_id__in=eligible_student_ids,
+                student__enrollments__course=course,
+                student__enrollments__status=EnrollmentStatus.ACTIVE,
+            )
+            .exclude(status=GradeStatus.RELEASED)
+            .update(
+                status=GradeStatus.RELEASED,
+                finalized_by=request.user,
+                finalized_at=now,
+                released_at=now,
+            )
         )
     log_security_event(
         request,
