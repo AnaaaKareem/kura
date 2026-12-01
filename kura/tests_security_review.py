@@ -128,6 +128,11 @@ class ComposeSecurityTests(SimpleTestCase):
             if parts[0].startswith("host"):
                 self.assertNotIn("kura-admin", parts, f"Remote superuser rule found: {stripped}")
 
+    def test_fido2_requires_user_verification(self):
+        from fido2.webauthn import UserVerificationRequirement
+
+        self.assertEqual(settings.MFA_FIDO2_USER_VERIFICATION, UserVerificationRequirement.REQUIRED)
+
 
 ACTIVATION_LINK_RE = re.compile(r"/password/reset/([A-Za-z0-9_-]+)/")
 STRONG_TEST_PASSWORD = "KuraReview!2026#SecurePass"
