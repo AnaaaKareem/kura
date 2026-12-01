@@ -95,6 +95,23 @@ class ComposeSecurityTests(SimpleTestCase):
         self.assertIn("secret_id_bound_cidrs=172.28.20.0/24", setup_text)
         self.assertIn("token_bound_cidrs=172.28.20.0/24", setup_text)
 
+    @skipIf(not (BASE_DIR / "docker" / "nftables" / "kura.nft").exists(), "kura.nft not available")
+    def test_nft_egress_jump_uses_pinned_bridge_name(self):
+        nft_text = (BASE_DIR / "docker" / "nftables" / "kura.nft").read_text(encoding="utf-8")
+        self.assertIn('iifname "kura-egress" ip saddr 172.28.60.10 jump web_egress', nft_text)
+        self.assertIn('meta nfproto ipv6 iifname "kura-egress" drop', nft_text)
+        self.assertNotIn('iifname "eth1"', nft_text)
+        web_egress_block = re.search(r"chain web_egress \{([^}]*)\}", nft_text, re.DOTALL)
+        self.assertIsNotNone(web_egress_block)
+        last_rule = [line.strip() for line in web_egress_block.group(1).splitlines() if line.strip()][-1]
+        self.assertEqual(last_rule, "counter drop")
+
+    @skipIf(not (BASE_DIR / "docker-compose.yml").exists(), "docker-compose.yml not available")
+    def test_compose_pins_egress_bridge_name(self):
+        compose = _load_compose()
+        egress = compose["networks"]["egress"]
+        self.assertEqual(egress["driver_opts"]["com.docker.network.bridge.name"], "kura-egress")
+
 
 ACTIVATION_LINK_RE = re.compile(r"/password/reset/([A-Za-z0-9_-]+)/")
 STRONG_TEST_PASSWORD = "KuraReview!2026#SecurePass"
