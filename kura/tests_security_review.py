@@ -815,3 +815,10 @@ class LowAndHousekeepingSecurityTests(TestCase):
     def test_cookie_samesite_is_lax(self):
         self.assertEqual(settings.SESSION_COOKIE_SAMESITE, "Lax")
         self.assertEqual(settings.CSRF_COOKIE_SAMESITE, "Lax")
+
+    def test_login_post_without_csrf_returns_403(self):
+        csrf_client = Client(enforce_csrf_checks=True)
+        resp_login = csrf_client.post(reverse("kura:login"), {"email": "a@b.co", "password": "x"})
+        self.assertEqual(resp_login.status_code, 403)
+        resp_reset = csrf_client.post(reverse("kura:password_reset_request"), {"email": "a@b.co"})
+        self.assertEqual(resp_reset.status_code, 403)

@@ -1388,6 +1388,9 @@ cmd_setup() {
 
     # The database must be up before Vault can create its roles.
     if ! planned "start db and wait until healthy"; then
+        if [ -z "${KURA_OFFSITE_BACKUP_DIR:-}" ]; then
+            say "Warning: KURA_OFFSITE_BACKUP_DIR is unset; pgBackRest repo2 will use the local Docker volume postgres_backups_offsite instead of a separate disk."
+        fi
         docker compose up -d --wait db
     fi
 
