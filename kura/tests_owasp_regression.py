@@ -553,7 +553,6 @@ class HTTPMethodEnforcementRegressionTests(TestCase):
             # grade / results
             ("grade_finalize", "instructor_a", reverse("kura:grade_finalize", kwargs={"grade_id": objs["grade_draft"].id})),
             ("course_result_calculate", "instructor_a", reverse("kura:course_result_calculate", kwargs={"course_id": course.id})),
-            ("course_result_release", "instructor_a", reverse("kura:course_result_release", kwargs={"course_id": course.id})),
             # upload
             ("course_file_upload", "instructor_a", reverse("kura:course_file_upload", kwargs={"course_id": course.id})),
             ("assessment_file_upload", "instructor_a", reverse("kura:assessment_file_upload", kwargs={"assessment_id": objs["assessment_open"].id})),

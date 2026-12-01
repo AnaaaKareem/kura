@@ -355,3 +355,185 @@ class SubmissionLatenessSecurityReviewTests(TestCase):
         attempt.refresh_from_db()
         self.assertGreaterEqual(attempt.submitted_at, before)
         self.assertGreaterEqual(attempt.late_by_seconds, 2 * 3600)
+
+
+class ResultReleaseAndGradeChangeTests(TestCase):
+    """Verify course result release skips ungraded/dropped students and grade changes enforce max_score."""
+
+    def setUp(self):
+        from decimal import Decimal
+        from kura.models import (
+            Assessment,
+            AssessmentAttempt,
+            AttemptStatus,
+            Course,
+            CourseStaff,
+            Enrollment,
+            EnrollmentStatus,
+            Grade,
+            GradeStatus,
+        )
+
+        self.head = _create_synthetic_user("rr.head@kura.edu", ["Department head"])
+        self.instructor = _create_synthetic_user("rr.instructor@kura.edu", ["Instructor"])
+        self.student_graded = _create_synthetic_user("rr.graded@kura.edu", ["Student"])
+        self.student_ungraded = _create_synthetic_user("rr.ungraded@kura.edu", ["Student"])
+        self.student_dropped = _create_synthetic_user("rr.dropped@kura.edu", ["Student"])
+        self.dept = Department.objects.create(name="Results Dept", code="RES", head_user=self.head)
+        self.course = Course.objects.create(
+            department=self.dept,
+            code="RES101",
+            title="Results Course",
+            semester="1",
+            academic_year=2026,
+            is_published=True,
+            published_by=self.instructor,
+            published_at=timezone.now(),
+        )
+        CourseStaff.objects.create(
+            course=self.course,
+            user=self.instructor,
+            staff_role="lead_instructor",
+            can_release_grades=True,
+        )
+        Enrollment.objects.create(course=self.course, student=self.student_graded, status=EnrollmentStatus.ACTIVE)
+        Enrollment.objects.create(course=self.course, student=self.student_ungraded, status=EnrollmentStatus.ACTIVE)
+        Enrollment.objects.create(
+            course=self.course,
+            student=self.student_dropped,
+            status=EnrollmentStatus.DROPPED,
+            dropped_at=timezone.now(),
+            dropped_by=self.head,
+        )
+
+        now = timezone.now()
+        self.assessment = Assessment.objects.create(
+            course=self.course,
+            title="CW1",
+            max_score=Decimal("50.00"),
+            opens_at=now - timezone.timedelta(days=2),
+            due_date=now - timezone.timedelta(days=1),
+            created_by=self.instructor,
+        )
+        attempt = AssessmentAttempt.objects.create(
+            assessment=self.assessment,
+            student=self.student_graded,
+            attempt_no=1,
+            status=AttemptStatus.REQUIRES_MANUAL_GRADING,
+            submitted_at=now - timezone.timedelta(days=1),
+            ip_address="127.0.0.1",
+        )
+        self.released_grade = Grade.objects.create(
+            assessment=self.assessment,
+            student=self.student_graded,
+            attempt=attempt,
+            score=Decimal("40.00"),
+            status=GradeStatus.RELEASED,
+        )
+        self.instructor_client, _ = create_authenticated_client(self.instructor, fresh_mfa=True)
+        self.head_client, _ = create_authenticated_client(self.head, fresh_mfa=True)
+
+    def test_release_skips_students_with_no_released_grades(self):
+        from kura.models import CourseResult, GradeStatus
+
+        resp = self.instructor_client.post(reverse("kura:course_result_release", kwargs={"course_id": self.course.id}))
+        self.assertEqual(resp.status_code, 302)
+        self.assertTrue(
+            CourseResult.objects.filter(
+                course=self.course,
+                student=self.student_graded,
+                status=GradeStatus.RELEASED,
+            ).exists()
+        )
+        self.assertFalse(
+            CourseResult.objects.filter(course=self.course, student=self.student_ungraded).exists()
+        )
+
+    def test_release_skips_dropped_students(self):
+        from decimal import Decimal
+        from kura.models import CourseResult, GradeStatus
+
+        dropped_draft = CourseResult.objects.create(
+            course=self.course,
+            student=self.student_dropped,
+            final_score=Decimal("60.00"),
+            status=GradeStatus.DRAFT,
+        )
+        self.instructor_client.post(reverse("kura:course_result_release", kwargs={"course_id": self.course.id}))
+        dropped_draft.refresh_from_db()
+        self.assertEqual(dropped_draft.status, GradeStatus.DRAFT)
+
+    def test_release_lists_students_before_confirming(self):
+        url = reverse("kura:course_result_release", kwargs={"course_id": self.course.id})
+        resp = self.instructor_client.get(url)
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, self.student_graded.email)
+        self.assertContains(resp, "80.00%")
+        self.assertNotContains(resp, self.student_ungraded.email)
+        self.assertNotContains(resp, self.student_dropped.email)
+        self.assertEqual(self.instructor_client.put(url).status_code, 405)
+        self.assertEqual(self.instructor_client.delete(url).status_code, 405)
+
+    def test_change_request_rejects_score_above_max(self):
+        from kura.models import GradeChangeRequest
+
+        url = reverse("kura:grade_change_request_create", kwargs={"grade_id": self.released_grade.id})
+        resp = self.instructor_client.post(url, {"proposed_score": "55.00", "reason": "Regrade above max"})
+        self.assertEqual(resp.status_code, 400)
+        self.assertFalse(GradeChangeRequest.objects.filter(grade=self.released_grade).exists())
+
+    def test_approve_revalidates_max(self):
+        from decimal import Decimal
+        from kura.models import ChangeRequestStatus, GradeChangeRequest
+
+        bad_req = GradeChangeRequest.objects.create(
+            grade=self.released_grade,
+            requested_by=self.instructor,
+            current_score=self.released_grade.score,
+            proposed_score=Decimal("99.00"),
+            reason="Tampered above max",
+            status=ChangeRequestStatus.PENDING,
+        )
+        url = reverse("kura:grade_change_request_review", kwargs={"request_id": bad_req.id})
+        resp = self.head_client.post(
+            url,
+            {"decision": ChangeRequestStatus.APPROVED, "review_note": "Approve attempt"},
+        )
+        self.assertEqual(resp.status_code, 400)
+        bad_req.refresh_from_db()
+        self.released_grade.refresh_from_db()
+        self.assertEqual(bad_req.status, ChangeRequestStatus.PENDING)
+        self.assertEqual(self.released_grade.score, Decimal("40.00"))
+
+    def test_percentage_is_clamped_before_average(self):
+        from decimal import Decimal
+        from kura.models import Assessment, AssessmentAttempt, AttemptStatus, Grade, GradeStatus
+        from kura.views import calculate_student_course_score
+
+        now = timezone.now()
+        second_assessment = Assessment.objects.create(
+            course=self.course,
+            title="CW2",
+            max_score=Decimal("50.00"),
+            opens_at=now - timezone.timedelta(days=2),
+            due_date=now - timezone.timedelta(days=1),
+            created_by=self.instructor,
+        )
+        attempt2 = AssessmentAttempt.objects.create(
+            assessment=second_assessment,
+            student=self.student_graded,
+            attempt_no=1,
+            status=AttemptStatus.REQUIRES_MANUAL_GRADING,
+            submitted_at=now - timezone.timedelta(days=1),
+            ip_address="127.0.0.1",
+        )
+        # First grade is 40/50 (80%). Second grade is inflated to 100/50 (200%), clamped to 100%.
+        # Clamped average is (80 + 100) / 2 = 90.00, not (80 + 200) / 2 = 140 -> 100.
+        Grade.objects.create(
+            assessment=second_assessment,
+            student=self.student_graded,
+            attempt=attempt2,
+            score=Decimal("100.00"),
+            status=GradeStatus.RELEASED,
+        )
+        self.assertEqual(calculate_student_course_score(self.course, self.student_graded), Decimal("90.00"))

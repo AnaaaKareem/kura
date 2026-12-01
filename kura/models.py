@@ -1247,6 +1247,16 @@ class GradeChangeRequest(models.Model):
             ),
         ]
 
+    def clean(self):
+        """Ensure proposed_score does not exceed the assessment's maximum score."""
+        super().clean()
+        if self.grade_id and self.proposed_score is not None:
+            max_score = self.grade.assessment.max_score
+            if self.proposed_score > max_score:
+                raise ValidationError(
+                    {"proposed_score": f"Proposed score cannot exceed the assessment maximum ({max_score})."}
+                )
+
     def __str__(self):
         """Formats this model's identifying fields for readable display."""
         return f"Change request on Grade {self.grade_id}: {self.current_score} -> {self.proposed_score} ({self.status})"

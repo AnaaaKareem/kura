@@ -6224,7 +6224,11 @@ def grade_change_request_create_view(request, grade_id):
         messages.warning(request, "A pending change request already exists for this grade.")
         return redirect("kura:course_grades", course_id=course.id)
 
-    form = GradeChangeRequestForm(request.POST or None, initial={"proposed_score": grade.score})
+    form = GradeChangeRequestForm(
+        request.POST or None,
+        max_score=getattr(grade.assessment, "max_score", None),
+        initial={"proposed_score": grade.score},
+    )
 
     if request.method == "POST" and form.is_valid():
         proposed = form.cleaned_data["proposed_score"]
@@ -6312,10 +6316,24 @@ def grade_change_request_review_view(request, request_id):
         with transaction.atomic():
             # Lock and require status=PENDING inside atomic() so a decided request cannot be re-decided (M1).
             change_request = get_object_or_404(
-                GradeChangeRequest.objects.select_for_update().select_related("grade", "requested_by"),
+                GradeChangeRequest.objects.select_for_update().select_related("grade__assessment", "requested_by"),
                 id=request_id,
                 status=ChangeRequestStatus.PENDING,
             )
+            if decision == ChangeRequestStatus.APPROVED:
+                try:
+                    change_request.clean()
+                except ValidationError:
+                    messages.error(
+                        request,
+                        f"Proposed score exceeds the assessment maximum ({change_request.grade.assessment.max_score}).",
+                    )
+                    return render(
+                        request,
+                        "kura/grades/change_request_review.html",
+                        {"form": form, "change_request": change_request},
+                        status=400,
+                    )
             change_request.status = decision
             change_request.reviewed_by = request.user
             change_request.review_note = review_note
@@ -6402,10 +6420,13 @@ def calculate_student_course_score(course, student):
         ).select_related("assessment")
     )
     if not released_grades:
-        return Decimal("0.00")
+        return None
 
-    # Average of score / maximum score, as a percentage.
-    total_pct = sum((g.score / g.assessment.max_score * 100) for g in released_grades)
+    # Clamp each grade percentage to 100 before averaging so one inflated score cannot mask others.
+    total_pct = sum(
+        min(Decimal("100"), (g.score / g.assessment.max_score) * Decimal("100"))
+        for g in released_grades
+    )
     average = total_pct / len(released_grades)
     return min(Decimal("100.00"), max(Decimal("0.00"), average.quantize(Decimal("0.01"))))
 
@@ -6445,6 +6466,8 @@ def course_result_calculate_view(request, course_id):
             if CourseResult.objects.filter(course=course, student=student, status=GradeStatus.RELEASED).exists():
                 continue
             final_val = calculate_student_course_score(course, student)
+            if final_val is None:
+                continue
 
             CourseResult.objects.update_or_create(
                 course=course,
@@ -6476,13 +6499,29 @@ def course_result_release_view(request, course_id):
     if not can_access_learning_records(request.user):
         raise PermissionDenied
 
-    if request.method != "POST":
-        return HttpResponseNotAllowed(["POST"])
+    if request.method not in ("GET", "POST"):
+        return HttpResponseNotAllowed(["GET", "POST"])
 
     course = get_object_or_404(Course, id=course_id)
 
     if not can_release_grades(request.user, course):
         raise PermissionDenied
+
+    if request.method == "GET":
+        enrollments = Enrollment.objects.filter(course=course, status=EnrollmentStatus.ACTIVE).select_related("student")
+        pending_releases = []
+        for enr in enrollments:
+            if CourseResult.objects.filter(course=course, student=enr.student, status=GradeStatus.RELEASED).exists():
+                continue
+            score = calculate_student_course_score(course, enr.student)
+            if score is None:
+                continue
+            pending_releases.append({"student": enr.student, "final_score": score})
+        return render(
+            request,
+            "kura/grades/course_result_release_confirm.html",
+            {"course": course, "pending_releases": pending_releases},
+        )
 
     # ACL-05: releasing a whole course's results needs a fresh second factor, the same as releasing a single grade.
     if not has_fresh_second_factor(request):
@@ -6493,24 +6532,38 @@ def course_result_release_view(request, course_id):
         Course.objects.select_for_update().get(id=course.id)
         # Recalculate drafts so grades released since the last calculation are included.
         enrollments = Enrollment.objects.filter(course=course, status=EnrollmentStatus.ACTIVE).select_related("student")
+        eligible_student_ids = []
         for enr in enrollments:
             # Released results are already on transcripts and must never be overwritten.
             if CourseResult.objects.filter(course=course, student=enr.student, status=GradeStatus.RELEASED).exists():
                 continue
+            score = calculate_student_course_score(course, enr.student)
+            if score is None:
+                continue
+            eligible_student_ids.append(enr.student_id)
             CourseResult.objects.update_or_create(
                 course=course,
                 student=enr.student,
                 defaults={
-                    "final_score": calculate_student_course_score(course, enr.student),
+                    "final_score": score,
                     "status": GradeStatus.DRAFT,
                 },
             )
         now = timezone.now()
-        released_count = CourseResult.objects.filter(course=course).exclude(status=GradeStatus.RELEASED).update(
-            status=GradeStatus.RELEASED,
-            finalized_by=request.user,
-            finalized_at=now,
-            released_at=now,
+        released_count = (
+            CourseResult.objects.filter(
+                course=course,
+                student_id__in=eligible_student_ids,
+                student__enrollments__course=course,
+                student__enrollments__status=EnrollmentStatus.ACTIVE,
+            )
+            .exclude(status=GradeStatus.RELEASED)
+            .update(
+                status=GradeStatus.RELEASED,
+                finalized_by=request.user,
+                finalized_at=now,
+                released_at=now,
+            )
         )
     log_security_event(
         request,

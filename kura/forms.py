@@ -8,6 +8,7 @@ from request.POST, and must log rejected fields by name only, never by value.
 import logging
 
 from django import forms
+from django.core.validators import MaxValueValidator
 from django.contrib.auth import authenticate
 from django.contrib.auth.hashers import check_password
 from django.contrib.auth.password_validation import validate_password
@@ -1209,6 +1210,20 @@ class GradeChangeRequestForm(SafeTextMixin, forms.Form):
             }
         ),
     )
+
+    def __init__(self, *args, max_score=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.max_score = max_score
+        if max_score is not None:
+            self.fields["proposed_score"].max_value = max_score
+            self.fields["proposed_score"].validators.append(MaxValueValidator(max_score))
+            self.fields["proposed_score"].widget.attrs["max"] = str(max_score)
+
+    def clean_proposed_score(self):
+        score = self.cleaned_data.get("proposed_score")
+        if score is not None and self.max_score is not None and score > self.max_score:
+            raise forms.ValidationError(f"Score cannot exceed the assessment maximum of {self.max_score}.")
+        return score
 
 
 class GradeChangeRequestReviewForm(SafeTextMixin, forms.Form):

@@ -167,7 +167,7 @@ ROUTE_CLASS_MAP = {
     "kura:grade_change_request_create": {"cls": "CLS-08", "methods": ("GET", "POST"), "public": False, "csrf_exempt": False, "fresh_mfa": False, "kw": "grade_released"},
     "kura:grade_change_request_review": {"cls": "CLS-08", "methods": ("GET", "POST"), "public": False, "csrf_exempt": False, "fresh_mfa": True, "kw": "change_request_pending"},
     "kura:course_result_calculate": {"cls": "CLS-08", "methods": ("POST",), "public": False, "csrf_exempt": False, "fresh_mfa": False, "kw": "course_a1"},
-    "kura:course_result_release": {"cls": "CLS-08", "methods": ("POST",), "public": False, "csrf_exempt": False, "fresh_mfa": True, "kw": "course_a1"},
+    "kura:course_result_release": {"cls": "CLS-08", "methods": ("GET", "POST"), "public": False, "csrf_exempt": False, "fresh_mfa": True, "kw": "course_a1"},
     "kura:student_transcript": {"cls": "CLS-08", "methods": ("GET",), "public": False, "csrf_exempt": False, "fresh_mfa": False, "kw": None},
 }
 
