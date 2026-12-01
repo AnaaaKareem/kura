@@ -112,6 +112,22 @@ class ComposeSecurityTests(SimpleTestCase):
         egress = compose["networks"]["egress"]
         self.assertEqual(egress["driver_opts"]["com.docker.network.bridge.name"], "kura-egress")
 
+    @skipIf(not (BASE_DIR / "docker-compose.yml").exists(), "docker-compose.yml not available")
+    def test_db_service_publishes_no_ports(self):
+        compose = _load_compose()
+        self.assertNotIn("ports", compose["services"]["db"])
+
+    @skipIf(not (BASE_DIR / "docker" / "postgres" / "pg_hba.conf").exists(), "pg_hba.conf not available")
+    def test_pg_hba_has_no_remote_superuser_line(self):
+        lines = (BASE_DIR / "docker" / "postgres" / "pg_hba.conf").read_text(encoding="utf-8").splitlines()
+        for raw in lines:
+            stripped = raw.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            parts = stripped.split()
+            if parts[0].startswith("host"):
+                self.assertNotIn("kura-admin", parts, f"Remote superuser rule found: {stripped}")
+
 
 ACTIVATION_LINK_RE = re.compile(r"/password/reset/([A-Za-z0-9_-]+)/")
 STRONG_TEST_PASSWORD = "KuraReview!2026#SecurePass"

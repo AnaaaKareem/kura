@@ -20,9 +20,6 @@ services:
     container_name: kura-db
     restart: unless-stopped
     # Database stays on the internal backend network; never publish 5432 on host interfaces.
-    # For temporary local debugging only (never commit uncommented):
-    # ports:
-    #   - "127.0.0.1:5432:5432"
     read_only: true
     # Writable in-memory RAM partitions: temp files, PostgreSQL Unix sockets (used by the health check and pgBackRest), and pgBackRest log files.
     tmpfs:
