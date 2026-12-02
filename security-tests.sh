@@ -17,7 +17,7 @@
 #
 # Settings you can override through the environment:
 #   PYTHON            Python to use (default: .venv/bin/python, then python3)
-#   TEST_DB_PORT      port for the throwaway PostgreSQL 17 container (default: 55432)
+#   TEST_DB_PORT      port for the throwaway PostgreSQL 17 container (default: auto-picked free loopback port)
 #   ZAP_PASSWORD      demo account password, required by the ZAP step (see scripts/zap-baseline.sh)
 #   ACTIVE_TARGET     host for the active scanners (default: localhost)
 #   FFUF_WORDLIST     wordlist for ffuf
@@ -47,8 +47,14 @@ OUT="docs/evidence/$DATE"
 PY="${PYTHON:-}"
 [ -n "$PY" ] || { [ -x .venv/bin/python ] && PY=.venv/bin/python || PY=python3; }
 VENV_BIN="$(dirname "$PY")"
-TEST_DB_PORT="${TEST_DB_PORT:-55432}"
-TEST_DB_NAME="kura-security-test-db"
+# Security: leave unset by default so Docker assigns a free ephemeral loopback port,
+# avoiding collisions with production ports or local dev/test containers (e.g. 55432).
+TEST_DB_PORT="${TEST_DB_PORT:-}"
+TEST_DB_NAME="kura-security-test-db-$$"
+cleanup_test_db() {
+    command -v docker > /dev/null 2>&1 && docker rm -f "$TEST_DB_NAME" > /dev/null 2>&1 || true
+}
+trap cleanup_test_db EXIT INT TERM
 ACTIVE_TARGET="${ACTIVE_TARGET:-localhost}"
 
 mkdir -p "$OUT"
@@ -84,8 +90,9 @@ need() {
 
 # Environment used by Django commands (the same values AGENTS.md lists).
 django_env() {
+    local db_port="${1:-$TEST_DB_PORT}"
     export DEBUG=True VAULT_ENABLED=False VAULT_DATABASE_CREDENTIALS=False CLAMAV_REQUIRED=False
-    export DATABASE_HOST=127.0.0.1 DATABASE_PORT="$TEST_DB_PORT" DATABASE_NAME=kura
+    export DATABASE_HOST=127.0.0.1 DATABASE_PORT="$db_port" DATABASE_NAME=kura
     export DATABASE_USER=kura-admin DATABASE_PASSWORD=testpass DB_SSL_MODE=
     export SECRET_KEY=local-test-secret-key-not-for-production-min-50-chars-long
 }
@@ -114,11 +121,39 @@ step_deploy_check() {
 step_django_suite() {
     # Starts a throwaway PostgreSQL 17 (never the Compose database), runs every test module, removes it.
     need docker || return $?
-    django_env
-    docker rm -f "$TEST_DB_NAME" > /dev/null 2>&1
-    docker run -d --name "$TEST_DB_NAME" -e POSTGRES_PASSWORD=testpass -e POSTGRES_USER=kura-admin \
-        -e POSTGRES_DB=kura -p "127.0.0.1:$TEST_DB_PORT:5432" postgres:17-alpine > /dev/null || return 1
-    sleep 8
+    cleanup_test_db
+    # Security: bind strictly to loopback (127.0.0.1); an empty host port tells Docker to pick an
+    # unused ephemeral port so the throwaway DB never collides with production or dev DB ports.
+    local bind_spec="127.0.0.1::5432"
+    if [ -n "$TEST_DB_PORT" ]; then
+        bind_spec="127.0.0.1:${TEST_DB_PORT}:5432"
+    fi
+    if ! docker run -d --name "$TEST_DB_NAME" -e POSTGRES_PASSWORD=testpass -e POSTGRES_USER=kura-admin \
+        -e POSTGRES_DB=kura -p "$bind_spec" postgres:17-alpine > /dev/null; then
+        cleanup_test_db
+        return 1
+    fi
+    local db_port
+    db_port="$(docker port "$TEST_DB_NAME" 5432/tcp | awk -F: 'NR==1 {print $NF}')"
+    if ! [[ "$db_port" =~ ^[0-9]+$ ]]; then
+        echo "Failed to resolve mapped host port for $TEST_DB_NAME (got: '$db_port')"
+        cleanup_test_db
+        return 1
+    fi
+    django_env "$db_port"
+    local ready=0
+    for _ in $(seq 1 40); do
+        if docker exec "$TEST_DB_NAME" pg_isready -h 127.0.0.1 -U kura-admin -d kura > /dev/null 2>&1; then
+            ready=1
+            break
+        fi
+        sleep 0.5
+    done
+    if [ "$ready" != 1 ]; then
+        echo "PostgreSQL container $TEST_DB_NAME did not become ready in time"
+        cleanup_test_db
+        return 1
+    fi
     local rc=0
     # Pages link to hashed static files, so the manifest must exist before the tests run.
     if [ ! -f staticfiles/staticfiles.json ]; then
@@ -132,7 +167,7 @@ step_django_suite() {
             | grep -vE '^time=' | sed -E 's/(session|csrf|token)[a-z_]*=[A-Za-z0-9_-]{16,}/\1=<redacted>/Ig'
         rc="${PIPESTATUS[0]}"
     fi
-    docker rm -f "$TEST_DB_NAME" > /dev/null 2>&1
+    cleanup_test_db
     return "$rc"
 }
 
@@ -175,10 +210,17 @@ step_compose_config() {
 }
 
 step_nft_syntax() {
-    # Syntax-checks the host firewall rules inside an unprivileged network namespace.
+    # Syntax-checks the host firewall rules inside a throwaway network namespace so
+    # the live host ruleset is never touched. Root runs use `unshare -n` directly
+    # because `unshare -rn` creates an unnecessary user namespace that fails under
+    # sudo; non-root runs need `-rn` to obtain CAP_NET_ADMIN inside the namespace.
     need nft || return $?
     if command -v unshare > /dev/null 2>&1; then
-        unshare -rn nft -c -f docker/nftables/kura.nft
+        if [ "$(id -u)" = 0 ]; then
+            unshare -n nft -c -f docker/nftables/kura.nft
+        else
+            unshare -rn nft -c -f docker/nftables/kura.nft
+        fi
     else
         nft -c -f docker/nftables/kura.nft
     fi

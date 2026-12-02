@@ -1458,6 +1458,13 @@ cmd_setup() {
         docker compose up -d --wait
     fi
 
+    # Seed demo accounts and sample course data only outside production so production deployments never receive default credentials.
+    if [ "${KURA_ENV:-development}" != "production" ]; then
+        if ! planned "seed demo accounts and sample course data"; then
+            docker compose exec -T -e DEBUG=True web python manage.py seed_demo_data
+        fi
+    fi
+
     cmd_grafana_users
     # The bouncer is a host package; setup skips it when the package is not installed.
     if command -v crowdsec-firewall-bouncer > /dev/null 2>&1; then
