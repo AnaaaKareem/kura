@@ -265,3 +265,6 @@ staticfiles/
 
 # Ephemeral CI ZAP session replacer file (never committed).
 .zap/ci-replacer.prop
+
+# Local professor discussion scenario generator and synthetic outputs (never committed).
+/professor_scenarios/

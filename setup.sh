@@ -677,26 +677,41 @@ show_root_token_on_failure() {
     fi
 }
 
-# Obtain a short-lived root token by prompting for the Vault unseal key.
+# Obtain a short-lived root token by prompting for unseal keys, as many as Vault's threshold needs.
 # Always sets an EXIT trap to revoke the temporary root token.
-# Root token recovery uses "vault operator generate-root" only after temporarily
-# enabling it in docker/vault/config/vault.hcl and restarting Vault.
+# This uses "vault operator generate-root", enabled in docker/vault/config/vault.hcl.
 obtain_temp_root_token() {
-    printf "Unseal key (input hidden): "
-    stty -echo 2>/dev/null || true
-    read -r UNSEAL_KEY
-    stty echo 2>/dev/null || true
-    echo ""
-    # Remove spaces, tabs and line breaks that often come along when pasting.
-    UNSEAL_KEY=$(printf '%s' "$UNSEAL_KEY" | tr -d ' \t\r\n')
+    local threshold index key out
+    threshold=$(vault_cli status -format=json 2>/dev/null | python3 -c 'import json, sys; print(json.load(sys.stdin).get("t", 1))' 2>/dev/null || echo 1)
+    case "$threshold" in
+        '' | *[!0-9]*) threshold=1 ;;
+    esac
 
     # Cancel any earlier attempt that was left unfinished (e.g. a wrong key).
     vault_cli operator generate-root -cancel > /dev/null 2>&1 || true
     OTP=$(vault_cli operator generate-root -generate-otp)
     NONCE=$(vault_cli operator generate-root -init -otp="$OTP" -format=json | grep '"nonce"' | cut -d'"' -f4)
-    ENCODED=$(printf '%s' "$UNSEAL_KEY" | vault_cli write -field=encoded_root_token sys/generate-root/update key=- nonce="$NONCE")
+
+    ENCODED=""
+    index=1
+    while [ "$index" -le "$threshold" ]; do
+        printf "Unseal key %s of %s (input hidden): " "$index" "$threshold"
+        stty -echo 2>/dev/null || true
+        read -r key
+        stty echo 2>/dev/null || true
+        echo ""
+        # Remove spaces, tabs and line breaks that often come along when pasting.
+        key=$(printf '%s' "$key" | tr -d ' \t\r\n')
+        out=$(printf '%s' "$key" | vault_cli write -format=json sys/generate-root/update key=- nonce="$NONCE")
+        key=""
+        ENCODED=$(printf '%s' "$out" | python3 -c 'import json, sys; data = json.load(sys.stdin); d = data.get("data") or data; print(d.get("encoded_root_token") or d.get("encoded_token") or "")')
+        index=$((index + 1))
+    done
+    if [ -z "$ENCODED" ]; then
+        vault_cli operator generate-root -cancel > /dev/null 2>&1 || true
+        die "Vault did not return a root token. Check that all $threshold unseal keys were correct."
+    fi
     ROOT_TOKEN=$(vault_cli operator generate-root -decode="$ENCODED" -otp="$OTP")
-    UNSEAL_KEY=""
 
     # Always revoke the temporary root token at the end, even if a step fails.
     trap revoke_root_token EXIT
@@ -706,7 +721,7 @@ obtain_temp_root_token() {
 
 # Add a service name to Vault's "kura-service" certificate role on a Vault that is already set up.
 # The root token was revoked at setup, so this:
-# 1. asks for the UNSEAL KEY (typed, not shown, never saved),
+# 1. asks for the UNSEAL KEYS (as many as the threshold; typed, not shown, never saved),
 # 2. makes a short-lived root token with "vault operator generate-root",
 # 3. adds the name to pki_int/roles/kura-service (keeping all other settings),
 # 4. revokes that root token again.
@@ -1321,7 +1336,10 @@ cmd_health() {
     # "|" separates the fields because Health is empty without a health check.
     docker compose ps -a --format '{{.Service}}|{{.State}}|{{.Health}}|{{.ExitCode}}' > /tmp/kura-health.$$
     while IFS='|' read -r service state health exit_code; do
-        if [ "$state" = "running" ] && { [ "$health" = "healthy" ] || [ -z "$health" ]; }; then
+        # kura-migrate is a one-shot migration init container that exits 0 before web starts.
+        if [ "$service" = "kura-migrate" ] && [ "$state" = "exited" ] && [ "$exit_code" = "0" ]; then
+            pass "$service completed cleanly (exit 0)"
+        elif [ "$state" = "running" ] && { [ "$health" = "healthy" ] || [ -z "$health" ]; }; then
             pass "$service is running${health:+ ($health)}"
         else
             fail "$service is $state${health:+ ($health)}"
@@ -1389,14 +1407,19 @@ cmd_setup() {
     # The database must be up before Vault can create its roles.
     if ! planned "start db and wait until healthy"; then
         if [ -z "${KURA_OFFSITE_BACKUP_DIR:-}" ]; then
+            if [ "${KURA_ENV:-development}" = "production" ]; then
+                die "KURA_OFFSITE_BACKUP_DIR must point to a separate disk or mount in production."
+            fi
             say "Warning: KURA_OFFSITE_BACKUP_DIR is unset; pgBackRest repo2 will use the local Docker volume postgres_backups_offsite instead of a separate disk."
+        elif [ "$(stat -c %d "$KURA_OFFSITE_BACKUP_DIR" 2>/dev/null)" = "$(stat -c %d "$PWD" 2>/dev/null)" ]; then
+            say "Warning: KURA_OFFSITE_BACKUP_DIR is on the same disk as this checkout, so it is not off-site."
         fi
         docker compose up -d --wait db
     fi
 
     # Migrate as kura_migrator through the web entrypoint before Vault exists.
     if ! planned "run migrations as kura_migrator"; then
-        docker compose run --rm --no-deps web migrate-only
+        docker compose run --rm --no-deps kura-migrate
     fi
 
     # A new, empty Docker volume belongs to root.

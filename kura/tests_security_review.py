@@ -145,10 +145,17 @@ class ComposeSecurityTests(SimpleTestCase):
         self.assertIn("172.28.0.0/16", cidrs)
 
     @skipIf(not (BASE_DIR / "docker" / "vault" / "config" / "vault.hcl").exists(), "vault.hcl missing")
-    def test_vault_hcl_has_no_unauthenticated_generate_root(self):
+    def test_vault_hcl_enables_generate_root_for_recovery_commands(self):
         hcl = (BASE_DIR / "docker" / "vault" / "config" / "vault.hcl").read_text(encoding="utf-8")
-        self.assertNotIn("enable_unauthenticated_access", hcl)
-        self.assertNotIn("generate-root", hcl)
+        self.assertIn('enable_unauthenticated_access = ["generate-root"]', hcl)
+
+    @skipIf(not (BASE_DIR / "setup.sh").exists(), "setup.sh missing")
+    def test_temp_root_token_accepts_several_unseal_keys(self):
+        setup_text = (BASE_DIR / "setup.sh").read_text(encoding="utf-8")
+        function_body = setup_text.split("obtain_temp_root_token() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("threshold", function_body)
+        self.assertIn("while", function_body)
+        self.assertIn("Unseal key %s of %s", function_body)
 
     @skipIf(not (BASE_DIR / "setup.sh").exists(), "setup.sh missing")
     def test_setup_script_supports_multiple_key_shares(self):
@@ -177,6 +184,19 @@ class ComposeSecurityTests(SimpleTestCase):
         env = compose["services"]["docker-api-proxy"]["environment"]
         self.assertEqual(str(env.get("POST")), "0")
         self.assertEqual(str(env.get("EXEC")), "0")
+
+    @skipIf(not (BASE_DIR / "docker-compose.yml").exists(), "docker-compose.yml missing")
+    def test_docker_proxy_keeps_containers_and_denies_exec(self):
+        compose = _load_compose()
+        env = compose["services"]["docker-api-proxy"]["environment"]
+        self.assertEqual(str(env.get("CONTAINERS")), "1")
+        self.assertEqual(str(env.get("EXEC")), "0")
+        self.assertEqual(str(env.get("POST")), "0")
+
+    @skipIf(not (BASE_DIR / "setup.sh").exists(), "setup.sh missing")
+    def test_setup_enforces_offsite_dir_in_production(self):
+        setup_text = (BASE_DIR / "setup.sh").read_text(encoding="utf-8")
+        self.assertIn("KURA_OFFSITE_BACKUP_DIR must point to a separate disk", setup_text)
 
     @skipIf(not (BASE_DIR / "docker-compose.yml").exists(), "docker-compose.yml missing")
     def test_web_service_has_no_migrator_key_mount(self):
@@ -612,6 +632,47 @@ class ResultReleaseAndGradeChangeTests(TestCase):
             status=GradeStatus.RELEASED,
         )
         self.assertEqual(calculate_student_course_score(self.course, self.student_graded), Decimal("90.00"))
+
+    def test_database_rejects_change_request_above_max(self):
+        from decimal import Decimal
+        from django.db import IntegrityError, transaction
+        from kura.models import ChangeRequestStatus, GradeChangeRequest
+
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            GradeChangeRequest.objects.create(
+                grade=self.released_grade,
+                requested_by=self.instructor,
+                current_score=self.released_grade.score,
+                proposed_score=Decimal("150.00"),
+                assessment_max_score=Decimal("100.00"),
+                reason="Above DB max constraint",
+                status=ChangeRequestStatus.PENDING,
+            )
+
+    def test_database_allows_change_request_within_max(self):
+        from decimal import Decimal
+        from kura.models import ChangeRequestStatus, GradeChangeRequest
+
+        req = GradeChangeRequest.objects.create(
+            grade=self.released_grade,
+            requested_by=self.instructor,
+            current_score=self.released_grade.score,
+            proposed_score=Decimal("90.00"),
+            assessment_max_score=Decimal("100.00"),
+            reason="Within DB max constraint",
+            status=ChangeRequestStatus.PENDING,
+        )
+        self.assertEqual(req.proposed_score, Decimal("90.00"))
+        self.assertEqual(req.assessment_max_score, Decimal("100.00"))
+
+    def test_create_view_stores_assessment_max_score(self):
+        from kura.models import GradeChangeRequest
+
+        url = reverse("kura:grade_change_request_create", kwargs={"grade_id": self.released_grade.id})
+        resp = self.instructor_client.post(url, {"proposed_score": "45.00", "reason": "Valid regrade"})
+        self.assertEqual(resp.status_code, 302)
+        created = GradeChangeRequest.objects.get(grade=self.released_grade)
+        self.assertEqual(created.assessment_max_score, self.released_grade.assessment.max_score)
 
 
 class RLSMissingContextTests(TestCase):

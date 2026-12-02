@@ -465,6 +465,7 @@ def build_security_fixture_set():
         requested_by=instructor_a,
         current_score=Decimal("88.00"),
         proposed_score=Decimal("92.00"),
+        assessment_max_score=grade_released.assessment.max_score,
         reason="Regrade rubric adjustment",
         status=ChangeRequestStatus.PENDING,
     )

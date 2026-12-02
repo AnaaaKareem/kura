@@ -223,6 +223,7 @@ class ReceiptSignatureTests(TestCase):
             requested_by=instructor,
             current_score=grade.score,
             proposed_score=Decimal("88.50"),
+            assessment_max_score=grade.assessment.max_score,
             reason="Re-marked question 2.",
         )
         head_client = self._authenticate(head)

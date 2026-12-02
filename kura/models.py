@@ -1214,6 +1214,7 @@ class GradeChangeRequest(models.Model):
     )
     current_score = models.DecimalField(max_digits=6, decimal_places=2)
     proposed_score = models.DecimalField(max_digits=6, decimal_places=2)
+    assessment_max_score = models.DecimalField(max_digits=6, decimal_places=2, null=True, blank=True)
     reason = models.TextField()
     status = models.CharField(max_length=20, choices=ChangeRequestStatus.choices, default=ChangeRequestStatus.PENDING)
     # Department head reviewing the change request.
@@ -1230,6 +1231,11 @@ class GradeChangeRequest(models.Model):
             models.CheckConstraint(
                 condition=models.Q(proposed_score__gte=0),
                 name="change_request_score_non_negative",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(assessment_max_score__isnull=True)
+                | models.Q(proposed_score__lte=models.F("assessment_max_score")),
+                name="change_request_score_within_max",
             ),
             models.CheckConstraint(
                 condition=models.Q(status=ChangeRequestStatus.PENDING)

@@ -6270,6 +6270,7 @@ def grade_change_request_create_view(request, grade_id):
             requested_by=request.user,
             current_score=grade.score,
             proposed_score=proposed,
+            assessment_max_score=grade.assessment.max_score,
             reason=reason,
             status=ChangeRequestStatus.PENDING,
         )

@@ -2207,6 +2207,7 @@ class GradeChangeRequestsTests(TestCase):
             requested_by=self.instructor,
             current_score=Decimal("75.00"),
             proposed_score=Decimal("85.00"),
+            assessment_max_score=self.assessment.max_score,
             reason="Upheld appeal: Question 4 recalculation.",
             status=ChangeRequestStatus.PENDING,
         )
@@ -2240,6 +2241,7 @@ class GradeChangeRequestsTests(TestCase):
             requested_by=self.instructor,
             current_score=Decimal("75.00"),
             proposed_score=Decimal("95.00"),
+            assessment_max_score=self.assessment.max_score,
             reason="Unsubstantiated point adjustment.",
             status=ChangeRequestStatus.PENDING,
         )
@@ -2262,6 +2264,7 @@ class GradeChangeRequestsTests(TestCase):
             requested_by=self.instructor,
             current_score=Decimal("75.00"),
             proposed_score=Decimal("85.00"),
+            assessment_max_score=self.assessment.max_score,
             reason="Self-approval attempt.",
             status=ChangeRequestStatus.PENDING,
         )
@@ -6487,7 +6490,8 @@ class DjangoSecurityBaselineTests(TestCase):
         )
         change_request = GradeChangeRequest.objects.create(
             grade=grade, requested_by=self.instructor, current_score=Decimal("75.00"),
-            proposed_score=Decimal("85.00"), reason="Marking error on question 2.",
+            proposed_score=Decimal("85.00"), assessment_max_score=self.assessment.max_score,
+            reason="Marking error on question 2.",
             status=ChangeRequestStatus.PENDING,
         )
         url = reverse("kura:grade_change_request_review", args=[change_request.id])
@@ -6542,7 +6546,8 @@ class DjangoSecurityBaselineTests(TestCase):
         )
         change_request = GradeChangeRequest.objects.create(
             grade=grade, requested_by=self.instructor, current_score=Decimal("75.00"),
-            proposed_score=Decimal("85.00"), reason="Marking error on question 2.",
+            proposed_score=Decimal("85.00"), assessment_max_score=self.assessment.max_score,
+            reason="Marking error on question 2.",
             status=ChangeRequestStatus.PENDING,
         )
         login_with_session(self.client, self.head)

@@ -31,6 +31,7 @@ services:
       - postgres_data:/var/lib/pgsql/17/data
       # pgBackRest WAL archive and backup repository storage (repo1 primary, repo2 off-site mount).
       - postgres_backups:/var/lib/pgbackrest
+      # repo2 is only truly off-site when KURA_OFFSITE_BACKUP_DIR points to a separate disk or mount. If it is unset, repo2 is a local Docker volume and setup.sh prints a warning.
       - "${KURA_OFFSITE_BACKUP_DIR:-postgres_backups_offsite}:/var/lib/pgbackrest-offsite"
       # Mutual TLS: PostgreSQL's own certificate and key, plus the CA certificate used to check client certificates.
       # Only these three files are mounted, so this container never sees another service's key or the CA private key.
@@ -691,7 +692,8 @@ services:
       - observability
       # Docker log access is limited by the internal socket-proxy network.
       - docker_api
-      # WP3 metrics are scraped from Vault and other internal services here.
+      # Alloy needs the backend network for the Postgres exporter and Vault metrics (docker/alloy/config.alloy).
+      # Its host mounts are read-only and limited to /proc, /sys and /var/log.
       - backend
     cap_drop:
       - ALL
@@ -736,6 +738,7 @@ services:
     # The upstream image needs root inside the container to read the Docker socket.
     environment:
       # Alloy needs only container and network listing, log reads, and Docker event updates.
+      # Alloy and CrowdSec need the container list. The proxy cannot split list from inspect, so no container may keep a secret in its environment.
       CONTAINERS: "1"
       EVENTS: "1"
       ALLOW_LOGS: "1"

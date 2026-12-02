@@ -38,3 +38,6 @@ uv.lock
 
 # Local collectstatic output. The collectstatic service fills the volume from the image.
 staticfiles/
+
+# Local professor discussion scenario tooling (never shipped in the image).
+professor_scenarios/
