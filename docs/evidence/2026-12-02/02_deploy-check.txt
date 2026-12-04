@@ -1,4 +1,0 @@
-# deploy-check | 2026-12-02T14:12:43Z | commit e5cc0db
-Vault unavailable for gmail app password: OSError
-time=2026-12-02T16:12:44+0200 level=INFO logger=kura.security event="log.chain.start" boot="2026-12-02T14:12:44+00:00" worker=383300 seq=0 mac="4d3115d54db51a23ffb9d1d4a3b81cfe"
-System check identified no issues (0 silenced).

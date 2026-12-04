@@ -1,2 +1,0 @@
-# pip-audit | 2026-12-02T14:15:49Z | commit e5cc0db
-No known vulnerabilities found, 3 ignored

@@ -1,3 +1,0 @@
-Vault unavailable for gmail app password: OSError
-time=2026-12-04T14:20:42+0200 level=INFO logger=kura.security event="log.chain.start" boot="2026-12-04T12:20:42+00:00" worker=213128 seq=0 mac="a2d477939c6c81bc335564aca7faf6a9"
-System check identified no issues (0 silenced).
