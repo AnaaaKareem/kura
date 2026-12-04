@@ -1,12 +1,12 @@
-"""Database models for Kura.
+"""PostgreSQL data models, custom column types, and policy helpers for Kura.
 
-Groups, in order: custom column types, enumerations, the user model, departments
-and roles, profiles, sessions and tokens, courses, files, attendance, assessments,
-grades, and the single-row security policy.
-
-Database CHECK constraints repeat the main business rules (file size, score range,
-date order) so a bug in the application cannot store invalid data. Row-level
-security policies on the sensitive tables live in the migrations.
+Defines custom PostgreSQL fields (FixedCharField, CIDRField), status
+enumerations, the custom User model and UserManager, RBAC tables, student and
+staff profiles, auth tokens and sessions, courses, encrypted file storage,
+outgoing email queue, ClamAV quarantine, schedules, attendance, assessments,
+signed grades and audit history, password history, and the singleton
+SecurityPolicy table. Database CHECK constraints mirror application validation
+rules, and Row-Level Security policies live in kura/migrations/.
 """
 
 import ipaddress
@@ -19,22 +19,42 @@ from django.core.validators import MinValueValidator, MaxValueValidator
 from django.db import DatabaseError, models
 
 
-# Custom PostgreSQL column types
+# Custom PostgreSQL column types for SHA-256 hex digests and CIDR subnets.
 
 
 class FixedCharField(models.CharField):
-    """
-    Fixed-width character column for 64-character SHA-256 hex digests.
-    It stores hashes for password resets, sessions, file checksums, and exam submissions.
+    """Fixed-width PostgreSQL char(N) column for 64-character SHA-256 hex digests.
+
+    Used by PasswordResetToken, UserSession, StoredFile, QuarantinedFile, and
+    AssessmentAttempt to store fixed-length hashes in PostgreSQL.
     """
 
     def db_type(self, connection):
-        """Return the PostgreSQL column type for this fixed-width character field."""
+        """Return the PostgreSQL char(N) column type for this field.
+
+        Args:
+            connection: Active Django database connection.
+
+        Returns:
+            PostgreSQL column type string "char(<max_length>)".
+        """
         return f"char({self.max_length})"
 
 
 def validate_cidr(value):
-    """Check that a value is a valid CIDR network address."""
+    """Validate that value is a strict IPv4 or IPv6 CIDR network address.
+
+    Who can use it:
+        Attached as a field validator on CIDRField.
+    Security:
+        Rejects host-bit or malformed CIDR strings before saving to PostgreSQL.
+
+    Args:
+        value: Network address string to validate.
+
+    Raises:
+        ValidationError: If value is not a valid strict CIDR block.
+    """
     try:
         ipaddress.ip_network(str(value), strict=True)
     except ValueError:
@@ -42,44 +62,82 @@ def validate_cidr(value):
 
 
 class CIDRField(models.Field):
-    """
-    Network address column that validates and stores IPv4 and IPv6 CIDR blocks.
-    It restricts exam access to authorized on-campus laboratory subnets like 10.20.0.0/24.
+    """PostgreSQL cidr column storing validated IPv4 or IPv6 network blocks.
+
+    Stores campus or lab subnet blocks in PostgreSQL and validates every
+    assigned value with validate_cidr.
     """
 
     description = "PostgreSQL CIDR network"
 
     def __init__(self, *args, **kwargs):
-        """Initializes a CIDR database field with its maximum string length and validator."""
+        """Initialize the CIDR field with a 43-character max length and validator.
+
+        Args:
+            *args: Positional arguments forwarded to models.Field.
+            **kwargs: Keyword arguments forwarded to models.Field.
+        """
         kwargs.setdefault("max_length", 43)
         super().__init__(*args, **kwargs)
         self.validators.append(validate_cidr)
 
     def db_type(self, connection):
-        """Return the database column type used to store this network field."""
+        """Return the PostgreSQL cidr column type string.
+
+        Args:
+            connection: Active Django database connection.
+
+        Returns:
+            The string "cidr".
+        """
         return "cidr"
 
     def from_db_value(self, value, expression, connection):
-        """Converts a CIDR value loaded from the database into a Python string."""
+        """Convert a PostgreSQL cidr value into a Python string.
+
+        Args:
+            value: Raw value returned by psycopg.
+            expression: Query expression object.
+            connection: Active Django database connection.
+
+        Returns:
+            String representation of the CIDR block, or None.
+        """
         if value is None:
             return None
         return str(value)
 
     def to_python(self, value):
-        """Converts an assigned CIDR value into the field's Python representation."""
+        """Convert an assigned value into a Python CIDR string or None.
+
+        Args:
+            value: Assigned Python value.
+
+        Returns:
+            String representation of value, or None if blank.
+        """
         if value in (None, ""):
             return None
         return str(value)
 
     def get_prep_value(self, value):
-        """Prepares a CIDR value for saving to PostgreSQL."""
+        """Normalize a CIDR value into canonical network notation for PostgreSQL.
+
+        Args:
+            value: Python CIDR string or None.
+
+        Returns:
+            Canonical strict CIDR string, or None if blank.
+        """
         if value in (None, ""):
             return None
         return str(ipaddress.ip_network(str(value), strict=True))
 
 
+# Hex character length of a SHA-256 digest stored in FixedCharField columns.
 SHA256_HEX = 64
 
+# Allowlist of MIME types accepted by upload views and enforced by StoredFile CHECK constraint.
 ALLOWED_UPLOAD_MIME_TYPES = [
     "application/pdf",
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -100,15 +158,15 @@ ALLOWED_UPLOAD_MIME_TYPES = [
     "image/webp",
     "video/mp4",
     "audio/mpeg",
-    # Zip archives are stored as-is and never extracted on the server.
+    # Store zip archives as opaque blobs and never extract them on the server.
     "application/zip",
 ]
 
-# 25 MiB upload ceiling enforced by Django validation and reverse proxies.
+# Maximum upload size (25 MiB) enforced by Django validators, PostgreSQL CHECK constraints, and nginx.
 MAX_UPLOAD_BYTES = 26214400
 
 
-# Enumerations
+# Domain enumerations backing TextChoices columns across Kura models.
 
 
 class AcademicLevel(models.TextChoices):
@@ -254,22 +312,37 @@ class ChangeRequestStatus(models.TextChoices):
     REJECTED = "rejected", "Rejected"
 
 
-# User Manager & Custom User Model
+# Custom user manager and AUTH_USER_MODEL table definition.
 
 
 class UserManager(BaseUserManager):
-    """
-    User manager for account creation and Argon2id password hashing.
-    Superuser creation assigns the Kura Admin role, which has administrative rights without grade access.
+    """Manager for kura.User handling NFKC email normalization and Argon2id hashing.
+
+    Writes to the users, roles, and user_roles tables in PostgreSQL.
     """
 
     def create_user(self, email, password=None, **extra_fields):
-        """Create and save a user account with a normalized email address."""
+        """Create and persist a User row with a normalized lowercase email.
+
+        Hashes password with Argon2id when supplied, or sets an unusable
+        password when None so account activation uses a reset token.
+
+        Args:
+            email: Institutional email address.
+            password: Optional plaintext password.
+            **extra_fields: Additional kura.User field values.
+
+        Returns:
+            The saved kura.User instance.
+
+        Raises:
+            ValueError: If email is empty.
+        """
         if not email:
             raise ValueError("The Email field must be set")
         email = self.normalize_email(email)
         user = self.model(email=email, **extra_fields)
-        # Password complexity/HIBP validation runs in the calling forms before create_user; CLI/tests use create_user directly.
+        # Web forms run password complexity and HIBP checks before calling create_user.
         if password:
             user.set_password(password)  # nosemgrep: python.django.security.audit.unvalidated-password.unvalidated-password
         else:
@@ -279,7 +352,14 @@ class UserManager(BaseUserManager):
 
     @classmethod
     def normalize_email(cls, email):
-        """Normalize account emails consistently with NFKC and lowercase ASCII handling."""
+        """Normalize an email address with NFKC, whitespace stripping, and lowercasing.
+
+        Args:
+            email: Raw email string or None.
+
+        Returns:
+            Normalized lowercase email string, or "" when empty.
+        """
         if not email:
             return ""
         import unicodedata
@@ -287,7 +367,16 @@ class UserManager(BaseUserManager):
         return unicodedata.normalize("NFKC", str(email).strip()).strip().lower()
 
     def create_superuser(self, email, password=None, **extra_fields):
-        """Create a user with active status and the Admin system role."""
+        """Create an active user and assign the Admin system role in UserRole.
+
+        Args:
+            email: Institutional email address for the administrator.
+            password: Optional plaintext password.
+            **extra_fields: Additional kura.User field values.
+
+        Returns:
+            The saved kura.User instance with the Admin role assigned.
+        """
         extra_fields.setdefault("is_active", True)
         user = self.create_user(email, password, **extra_fields)
         admin_role, _ = Role.objects.get_or_create(
@@ -403,11 +492,12 @@ class Building(models.Model):
     name = models.CharField(max_length=80, unique=True)
 
     def __str__(self):
+        """Return the building name for display."""
         return self.name
 
 
 class Room(models.Model):
-    """An office room in a building."""
+    """Office room located inside a Building."""
 
     building = models.ForeignKey(Building, on_delete=models.PROTECT, related_name="rooms")
     name = models.CharField(max_length=80)
@@ -416,6 +506,7 @@ class Room(models.Model):
         constraints = [models.UniqueConstraint(fields=["building", "name"], name="unique_building_room")]
 
     def __str__(self):
+        """Return the building and room names for display."""
         return f"{self.building.name}, {self.name}"
 
 
@@ -1381,12 +1472,30 @@ class SecurityPolicy(models.Model):
         ]
 
     def __str__(self):
+        """Return the display label for the singleton SecurityPolicy row."""
         return "Active Security Policy"
 
 
 def get_security_policy():
-    """Return active SecurityPolicy values from the DB, falling back to settings defaults."""
-    # Defaults come from settings, so the site still works before the policy row exists or while the database is down.
+    """Return active SecurityPolicy values from PostgreSQL or settings defaults.
+
+    Queries row pk=1 of security_policies and falls back to config.settings
+    defaults when the row does not exist yet or PostgreSQL raises
+    DatabaseError.
+
+    Who can use it:
+        SessionValidationMiddleware, django-axes callables, and password
+        validation helpers in kura.views.
+    Security:
+        Provides bounded security policy parameters with safe fallback defaults
+        during startup or database outages.
+
+    Returns:
+        Dictionary with min_password_length, password_history_count,
+        axes_failure_limit, axes_cooloff_hours, session_idle_minutes, and
+        session_absolute_hours.
+    """
+    # Build safe fallback defaults from config.settings before querying PostgreSQL.
     min_pw = 12
     for validator in getattr(settings, "AUTH_PASSWORD_VALIDATORS", []):
         if validator["NAME"].endswith("MinimumLengthValidator"):
@@ -1406,7 +1515,7 @@ def get_security_policy():
         "session_idle_minutes": max(1, getattr(settings, "SESSION_COOKIE_AGE", 1800) // 60),
         "session_absolute_hours": getattr(settings, "SESSION_ABSOLUTE_HOURS", 12),
     }
-    # A saved policy row overrides the defaults.
+    # Override defaults with the live singleton SecurityPolicy row when reachable.
     try:
         row = SecurityPolicy.objects.filter(pk=1).first()
     except DatabaseError:

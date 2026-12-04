@@ -1,4 +1,9 @@
-"""Verify tamper-evident HMAC-SHA256 log chains emitted by kura.logging_utils."""
+"""Management command to verify tamper-evident HMAC-SHA256 security log chains.
+
+Reads exported kura.security log lines from a file or stdin, splits them by
+worker PID, checks monotonic sequence numbers, and recomputes chained
+HMAC-SHA256 tags using settings.LOG_HMAC_KEY.
+"""
 
 import hashlib
 import hmac
@@ -14,6 +19,11 @@ _PAIR_RE = re.compile(r'([A-Za-z0-9_]+)=("(?:\\.|[^"])*"|\S+)')
 
 
 def _log_hmac_key_bytes():
+    """Return UTF-8 HMAC key bytes matching kura.logging_utils._get_log_hmac_key_bytes.
+
+    Returns:
+        Key material encoded as UTF-8 bytes.
+    """
     raw_key = getattr(settings, "LOG_HMAC_KEY", "") or ""
     if not raw_key:
         raw_key = hmac.new(settings.SECRET_KEY.encode("utf-8"), b"kura-log-hmac-v1", hashlib.sha256).hexdigest()
@@ -21,6 +31,14 @@ def _log_hmac_key_bytes():
 
 
 def _decode_value(token):
+    """Decode a JSON-quoted or bare logfmt value token into a Python string.
+
+    Args:
+        token: Raw regex match string for a logfmt field value.
+
+    Returns:
+        Decoded string value.
+    """
     if token.startswith('"') and token.endswith('"'):
         try:
             return json.loads(token)
@@ -30,11 +48,23 @@ def _decode_value(token):
 
 
 def verify_log_lines(lines, key_bytes=None):
-    """Verify sequence continuity and HMAC-SHA256 links across security log lines.
+    """Verify sequence continuity and chained HMAC-SHA256 tags across log lines.
 
-    Who can use it: verify_log_chain management command and G11 unit tests.
-    Security: Splits each line per worker PID, validates monotonic seq increments (catch deletions),
-    and recomputes chained HMAC-SHA256 tags (catch edits); raises ValueError on first violation.
+    Who can use it:
+        verify_log_chain management command and unit tests.
+    Security:
+        Detects deleted, reordered, edited, or forged kura.security log lines
+        per worker PID by validating seq increments and recomputing HMAC tags.
+
+    Args:
+        lines: Iterable of raw log line strings.
+        key_bytes: Optional UTF-8 HMAC key override; defaults to settings.LOG_HMAC_KEY.
+
+    Returns:
+        Count of verified chained security log lines.
+
+    Raises:
+        ValueError: On the first missing anchor, sequence gap, or HMAC mismatch.
     """
     if key_bytes is None:
         key_bytes = _log_hmac_key_bytes()
@@ -100,6 +130,11 @@ class Command(BaseCommand):
     help = "Verify worker/seq/mac log chains emitted by log_security_event (G11)."
 
     def add_arguments(self, parser):
+        """Register the required --from input source argument.
+
+        Args:
+            parser: Django CommandParser instance.
+        """
         parser.add_argument(
             "--from",
             dest="source",
@@ -108,6 +143,15 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args, **options):
+        """Read log lines from file or stdin and validate the HMAC chain.
+
+        Args:
+            *args: Unused positional CLI arguments.
+            **options: Parsed CLI options containing source.
+
+        Raises:
+            CommandError: If verify_log_lines detects any chain violation.
+        """
         source = options["source"]
         if source == "-":
             lines = sys.stdin.readlines()

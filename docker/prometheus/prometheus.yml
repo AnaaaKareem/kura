@@ -1,7 +1,4 @@
-# Prometheus Configuration (prometheus.yml)
-# Time-series metrics engine collecting infrastructure and service telemetry.
-# Connected to the internal 'observability' network.
-
+# Configure Prometheus scrape and alert-rule evaluation intervals to 15 seconds on the observability network.
 global:
   scrape_interval: 15s
   evaluation_interval: 15s

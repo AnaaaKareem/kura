@@ -1,8 +1,8 @@
-"""Role and course checks used by views before they show or change records.
+"""Role, course-assignment, RLS context, and step-up MFA authorization helpers.
 
-Every helper treats anonymous or inactive users as having no access. Roles come
-from the UserRole table, and course access also needs a matching CourseStaff or
-Enrollment row, so holding a role alone is never enough to open a course.
+Queries UserRole, RolePermission, CourseStaff, and Enrollment in PostgreSQL to
+enforce object-level permissions and separation of duties across views and
+management commands.
 """
 from contextlib import contextmanager
 
@@ -14,10 +14,16 @@ from .models import CourseStaff, Enrollment, EnrollmentStatus, RolePermission, U
 
 @contextmanager
 def service_rls_context():
-    """Set the PostgreSQL service RLS context for authorized background commands (nest-safe).
+    """Set kura.service_role on the PostgreSQL connection for background commands.
 
-    Security: kura.service_role is a session variable the database role may change,
-    so RLS protects against application bugs rather than code execution in the web container.
+    Saves any existing kura.service_role value so nested calls restore the
+    prior value cleanly, and resets the session variable on exit.
+
+    Who can use it:
+        Authorized management commands in kura/management/commands/.
+    Security:
+        Activates PostgreSQL Row-Level Security service policies for
+        maintenance jobs without leaving elevated context on pooled connections.
     """
     with connection.cursor() as cursor:
         cursor.execute("SELECT current_setting('kura.service_role', true);")
@@ -28,17 +34,31 @@ def service_rls_context():
     finally:
         with connection.cursor() as cursor:
             if previous_role:
-                # set_config is SET for the session, but accepts a bound parameter.
+                # Restore the previous service role using a bound parameter.
                 cursor.execute("SELECT set_config('kura.service_role', %s, false);", [previous_role])
             else:
                 cursor.execute("RESET kura.service_role;")
 
 
 def has_role(user, role_name):
-    """Check whether an active user has been assigned a specific system role.
-    Returns False for anonymous or inactive accounts.
+    """Check whether an active user holds a named system role in UserRole.
+
+    Queries the UserRole table in PostgreSQL and returns False for anonymous
+    or inactive accounts.
+
+    Who can use it:
+        Views and permission helpers across kura.
+    Security:
+        Role-based access control check against kura.UserRole.
+
+    Args:
+        user: kura.User or AnonymousUser instance.
+        role_name: Exact Role.name string to check.
+
+    Returns:
+        True when the user is active and holds the named role, else False.
     """
-    # Anonymous or inactive users cannot hold active roles.
+    # Deny anonymous or inactive accounts before querying UserRole.
     if not user or not user.is_authenticated or not user.is_active:
         return False
 
@@ -46,24 +66,65 @@ def has_role(user, role_name):
 
 
 def is_admin_course_manager(user):
-    """Check whether the user has institution-wide course management authority (Admin role)."""
-    # The system role, not Django's unrelated is_staff flag, grants this authority.
+    """Check whether the user holds the Admin system role for course management.
+
+    Delegates to has_role(user, "Admin") rather than Django's is_staff flag.
+
+    Who can use it:
+        Course administration views in kura.views.
+    Security:
+        Role-based access control using the Admin system role.
+
+    Args:
+        user: kura.User or AnonymousUser instance.
+
+    Returns:
+        True if the user is an active Admin, else False.
+    """
+    # Check the Admin system role rather than Django's is_staff flag.
     return has_role(user, "Admin")
 
 
 def can_manage_quarantine(user):
-    """Check whether the user may see and delete quarantined uploads (files ClamAV rejected).
-    Rule: system security and maintenance belong to the Admin role only.
+    """Check whether the user can view and delete ClamAV-quarantined uploads.
+
+    Delegates to has_role(user, "Admin") because quarantine management is
+    restricted to administrators.
+
+    Who can use it:
+        Quarantine list and delete views in kura.views.
+    Security:
+        Restricts infected upload review and deletion to the Admin role.
+
+    Args:
+        user: kura.User or AnonymousUser instance.
+
+    Returns:
+        True if the user is an active Admin, else False.
     """
-    # Only the Admin system role may review infected uploads.
+    # Restrict quarantine management to the Admin role.
     return has_role(user, "Admin")
 
 
 def can_access_learning_records(user):
-    """Check whether the user is allowed to access learning records and grades.
-    Denies access when the user holds either the Admin or Registrar role.
+    """Check whether the user is allowed to access instructional content and grades.
+
+    Returns False whenever the user holds the Admin or Registrar role, even if
+    the account also holds another role.
+
+    Who can use it:
+        Permission checks and grading or course-content views in kura.views.
+    Security:
+        Separation of duties blocking Admins and Registrars from grades and
+        instructional records.
+
+    Args:
+        user: kura.User or AnonymousUser instance.
+
+    Returns:
+        False for Admin or Registrar accounts, otherwise True.
     """
-    # A restricted role still applies when the same user also has another role.
+    # Enforce separation of duties even when a user holds multiple roles.
     if has_role(user, "Admin"):
         return False
 
@@ -74,14 +135,32 @@ def can_access_learning_records(user):
 
 
 def has_permission(user, action, resource, scope):
-    """Check whether any of the user's assigned roles grant a system permission.
-    Admins and Registrars are blocked from instructional content and grades.
+    """Check whether any of the user's roles grant a specific permission tuple.
+
+    Queries UserRole and RolePermission in PostgreSQL and denies restricted
+    learning resources to Admins and Registrars.
+
+    Who can use it:
+        Views in kura.views checking fine-grained RBAC grants.
+    Security:
+        Role-based permission check combined with Admin/Registrar separation of
+        duties on learning resources.
+
+    Args:
+        user: kura.User or AnonymousUser instance.
+        action: Permission action string (for example "read" or "write").
+        resource: Permission resource name.
+        scope: Permission scope name.
+
+    Returns:
+        True if an active role grants the permission and separation of duties
+        allows it, else False.
     """
-    # Anonymous or inactive users have no permissions.
+    # Deny anonymous or inactive accounts before querying permissions.
     if not user or not user.is_authenticated or not user.is_active:
         return False
 
-    # An additional role must not bypass restricted access to teaching or assessment content.
+    # Block Admin and Registrar accounts from learning and grading resources regardless of extra roles.
     restricted_resources = (
         "grades",
         "course_grades",
@@ -96,7 +175,7 @@ def has_permission(user, action, resource, scope):
     if resource in restricted_resources and not can_access_learning_records(user):
         return False
 
-    # Look up if any of the user's roles has been granted this permission.
+    # Query RolePermission for any role assigned to the user in UserRole.
     user_roles = UserRole.objects.filter(user=user).values_list("role_id", flat=True)
     return RolePermission.objects.filter(
         role_id__in=user_roles,
@@ -107,12 +186,29 @@ def has_permission(user, action, resource, scope):
 
 
 def is_department_head(user, department):
-    """Check whether the user is the appointed Department Head for the given department."""
-    # Anonymous or inactive users cannot be department heads.
+    """Check whether the user is the active Department Head for department.
+
+    Verifies both department.head_user_id and the Department head role in
+    UserRole.
+
+    Who can use it:
+        Department report and grade change request review views in kura.views.
+    Security:
+        Object-level permission binding the user to the specific department and
+        verifying the active Department head role.
+
+    Args:
+        user: kura.User or AnonymousUser instance.
+        department: kura.Department instance or None.
+
+    Returns:
+        True if the user heads the given department and holds the role, else False.
+    """
+    # Deny anonymous or inactive accounts.
     if not user or not user.is_authenticated or not user.is_active:
         return False
 
-    # Check if the user is the assigned head of this department and holds the Department head role.
+    # Confirm the user is assigned as head_user on this specific Department row.
     if not department or department.head_user_id != user.id:
         return False
 
@@ -120,12 +216,29 @@ def is_department_head(user, department):
 
 
 def is_course_staff(user, course):
-    """Check whether the user is assigned as staff (instructor or TA) on the course."""
-    # Anonymous or inactive users cannot be course staff.
+    """Check whether the user is assigned as an instructor or TA on course.
+
+    Queries CourseStaff in PostgreSQL and requires the user's current system
+    role in UserRole to match their CourseStaff assignment.
+
+    Who can use it:
+        Course, attendance, assessment, and grading views in kura.views.
+    Security:
+        Object-level course permission requiring both an active system role and
+        a matching CourseStaff row.
+
+    Args:
+        user: kura.User or AnonymousUser instance.
+        course: kura.Course instance.
+
+    Returns:
+        True if the user is active course staff on course, else False.
+    """
+    # Deny anonymous or inactive accounts.
     if not user or not user.is_authenticated or not user.is_active:
         return False
 
-    # The current system role must match the course assignment, even after a role change.
+    # Require the current system role to match the CourseStaff row so revoked roles lose access immediately.
     if (
         has_role(user, "Instructor")
         and CourseStaff.objects.filter(
@@ -142,14 +255,29 @@ def is_course_staff(user, course):
 
 
 def is_course_instructor(user, course):
-    """Check whether the user is assigned as a lead or co-instructor on the course.
-    Rule: teaching assistants may enter grades but cannot finalize them.
+    """Check whether the user is a lead or co-instructor on course.
+
+    Queries CourseStaff and UserRole in PostgreSQL. Teaching assistants return
+    False so they cannot finalize grades or change course settings.
+
+    Who can use it:
+        Instructor-only course, assessment, and grade finalization views.
+    Security:
+        Object-level permission separating instructors from teaching assistants.
+
+    Args:
+        user: kura.User or AnonymousUser instance.
+        course: kura.Course instance.
+
+    Returns:
+        True if the user holds the Instructor role and a lead or co-instructor
+        assignment on course, else False.
     """
-    # Anonymous or inactive users cannot be course instructors.
+    # Deny anonymous or inactive accounts.
     if not user or not user.is_authenticated or not user.is_active:
         return False
 
-    # Both the Instructor role and a lead/co-instructor assignment on this course are required.
+    # Require both the Instructor role and a lead or co-instructor CourseStaff row.
     return (
         has_role(user, "Instructor")
         and CourseStaff.objects.filter(
@@ -161,12 +289,29 @@ def is_course_instructor(user, course):
 
 
 def is_lead_instructor(user, course):
-    """Check whether the user is assigned as the Lead Instructor for the course."""
-    # Anonymous or inactive users cannot be lead instructors.
+    """Check whether the user is the Lead Instructor for course.
+
+    Queries CourseStaff and UserRole in PostgreSQL for a lead_instructor
+    assignment paired with the active Instructor role.
+
+    Who can use it:
+        Views restricted to the course lead instructor (such as TA assignment).
+    Security:
+        Object-level permission requiring both the Instructor role and
+        lead_instructor assignment.
+
+    Args:
+        user: kura.User or AnonymousUser instance.
+        course: kura.Course instance.
+
+    Returns:
+        True if the user is the active lead instructor on course, else False.
+    """
+    # Deny anonymous or inactive accounts.
     if not user or not user.is_authenticated or not user.is_active:
         return False
 
-    # A former instructor must not retain lead-instructor authority.
+    # Require both the Instructor role and a lead_instructor CourseStaff row.
     return (
         has_role(user, "Instructor")
         and CourseStaff.objects.filter(
@@ -178,18 +323,33 @@ def is_lead_instructor(user, course):
 
 
 def can_release_grades(user, course):
-    """Check whether the user is allowed to release finalized grades for this course.
-    Requires the Instructor role and the can_release_grades flag on the course assignment.
+    """Check whether the user can release finalized grades for course.
+
+    Checks separation of duties, the Instructor system role, and a CourseStaff
+    row with can_release_grades set to True.
+
+    Who can use it:
+        Grade release and course result release views in kura.views.
+    Security:
+        Object-level permission requiring Instructor role, separation of
+        duties, and explicit can_release_grades delegation.
+
+    Args:
+        user: kura.User or AnonymousUser instance.
+        course: kura.Course instance.
+
+    Returns:
+        True if the user may release grades for course, else False.
     """
-    # Anonymous or inactive users cannot release grades.
+    # Deny anonymous or inactive accounts.
     if not user or not user.is_authenticated or not user.is_active:
         return False
 
-    # Only instructors can release grades; restricted roles cannot bypass this rule.
+    # Enforce separation of duties and require the Instructor system role.
     if not can_access_learning_records(user) or not has_role(user, "Instructor"):
         return False
 
-    # Instructors must have can_release_grades=True on their staff assignment.
+    # Require an explicit can_release_grades=True CourseStaff assignment on this course.
     return CourseStaff.objects.filter(
         course=course,
         user=user,
@@ -199,12 +359,28 @@ def can_release_grades(user, course):
 
 
 def is_enrolled(user, course):
-    """Check whether the user has an active student enrollment in the course."""
-    # Anonymous or inactive users cannot be enrolled.
+    """Check whether the user has an ACTIVE student enrollment in course.
+
+    Queries the Enrollment table in PostgreSQL for status ACTIVE.
+
+    Who can use it:
+        Student course, attendance, assessment, and grade views in kura.views.
+    Security:
+        Object-level permission restricting course access to actively enrolled
+        students.
+
+    Args:
+        user: kura.User or AnonymousUser instance.
+        course: kura.Course instance.
+
+    Returns:
+        True if the user has an ACTIVE Enrollment row for course, else False.
+    """
+    # Deny anonymous or inactive accounts.
     if not user or not user.is_authenticated or not user.is_active:
         return False
 
-    # Check for an active enrollment record.
+    # Query PostgreSQL for an ACTIVE Enrollment row matching student and course.
     return Enrollment.objects.filter(
         course=course,
         student=user,
@@ -213,32 +389,60 @@ def is_enrolled(user, course):
 
 
 def student_can_see_course(user, course):
-    """Check whether a student can open a course's materials and assessments.
-    Enforces the coursework specification rule: students see only published courses.
+    """Check whether an active student may view course materials and assessments.
+
+    Returns course.is_published so unpublished draft courses remain hidden from
+    students.
+
+    Who can use it:
+        Course detail, file download, and assessment views in kura.views.
+    Security:
+        Prevents students from accessing unpublished draft courses.
+
+    Args:
+        user: kura.User or AnonymousUser instance.
+        course: kura.Course instance.
+
+    Returns:
+        True if the user is active and course.is_published is True, else False.
     """
-    # Anonymous or inactive users cannot access course content.
+    # Deny anonymous or inactive accounts.
     if not user or not user.is_authenticated or not user.is_active:
         return False
 
-    # Draft courses stay hidden until an instructor publishes them.
+    # Hide unpublished draft courses from students.
     return course.is_published
 
 
-# How long a fresh second-factor check counts for (seconds).
+# Validity window in seconds (5 minutes) for a recent step-up MFA confirmation.
 FRESH_SECOND_FACTOR_SECONDS = 300
 
 
 def has_fresh_second_factor(request):
-    """Check for a second-factor code accepted in the last five minutes (AUTH-02, ACL-05).
+    """Check whether the current session completed step-up MFA within 5 minutes.
 
-    Passkey changes, role changes, account deactivation and result releases use
-    this check so a stolen session cookie alone cannot authorize them.
-    Users without MFA pass because they have no second factor to check.
+    Reads the mfa_reauth_at timestamp stored in request.session by
+    mfa_reauth_view and compares its age against FRESH_SECOND_FACTOR_SECONDS.
+    Users with mfa_enabled set to False return True.
+
+    Who can use it:
+        High-risk views in kura.views (passkey changes, role updates, account
+        deactivation, and grade result release).
+    Security:
+        Step-up MFA verification so a stolen session cookie alone cannot
+        authorize sensitive administrative or grading actions.
+
+    Args:
+        request: Current Django HttpRequest.
+
+    Returns:
+        True if MFA is disabled or mfa_reauth_at is newer than 300 seconds,
+        else False.
     """
     if not request.user.mfa_enabled:
         return True
 
-    # The time of the last successful check is kept in the session.
+    # Read the epoch timestamp recorded by mfa_reauth_view in the Django session.
     confirmed_at = request.session.get("mfa_reauth_at")
     if not confirmed_at:
         return False

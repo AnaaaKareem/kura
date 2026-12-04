@@ -17,7 +17,7 @@ table inet kura_host {
     # Optional IPv6 admin addresses, for example: elements = { 2001:db8::10 }
     set admin_allowlist6 { type ipv6_addr; flags interval; }
 
-    # Web egress allowlist for INFRA-26–31.
+    # Web egress allowlist for the web container (172.28.60.10): permits only HaveIBeenPwned (443), Gmail SMTP (587), and DNS (1.1.1.1:53).
 # web runs on the egress network at 172.28.60.10 and may reach only:
 #   - api.pwnedpasswords.com:443 (HaveIBeenPwned breach check)
 #   - smtp.gmail.com:587 (Gmail SMTP, STARTTLS)

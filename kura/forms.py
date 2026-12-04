@@ -1,8 +1,10 @@
-"""Forms that validate every piece of user input before a view uses it.
+"""Django forms and input validation helpers for Kura.
 
-Forms limit which fields a request may set, check formats and ranges, and apply
-the password and email rules. Views must read values from cleaned_data, never
-from request.POST, and must log rejected fields by name only, never by value.
+Validates and normalizes all HTTP form submissions before views in kura.views
+read cleaned_data or write to PostgreSQL. Enforces Unicode safety through
+SafeTextMixin, password history and policy checks through PasswordHistory and
+SecurityPolicy, and object-scoped querysets for course, department, and room
+selections.
 """
 
 import logging
@@ -39,22 +41,45 @@ from .text_safety import has_mixed_scripts, normalize_email, normalize_text
 
 
 class SafeTextMixin:
-    """Normalize and validate Unicode text/email inputs before field validators run (G08).
+    """Apply NFKC normalization and control-character rejection to form text fields.
 
-    Who can use it: All non-password text/email forms in kura/forms.py.
-    Security: Applies NFKC normalization, blocks bidi/control characters, requires ASCII
-    for EmailField, and logs mixed-script tokens without modifying PasswordInput values.
+    Wraps EmailField.to_python with kura.text_safety.normalize_email and
+    CharField.to_python with kura.text_safety.normalize_text, while leaving
+    PasswordInput widgets untouched. Logs input.mixed_script to kura.security
+    when a token mixes Latin with Cyrillic or Greek characters.
+
+    Who can use it:
+        All non-password text and email forms in kura.forms.
+    Security:
+        Input validation blocking bidirectional overrides, zero-width controls,
+        and non-ASCII email homoglyphs.
     """
 
     def __init__(self, *args, **kwargs):
+        """Initialize the form and wrap non-password CharField and EmailField parsers.
+
+        Args:
+            *args: Positional arguments forwarded to the parent Form class.
+            **kwargs: Keyword arguments forwarded to the parent Form class.
+        """
         super().__init__(*args, **kwargs)
         for field_name, field in self.fields.items():
+            # Never alter password inputs so passphrases and symbols remain verbatim.
             if isinstance(field.widget, forms.PasswordInput):
                 continue
             if isinstance(field, forms.EmailField):
                 orig_to_python = field.to_python
 
                 def _safe_email_to_python(value, _orig=orig_to_python):
+                    """Coerce an email field value and enforce ASCII NFKC normalization.
+
+                    Args:
+                        value: Raw submitted email value.
+                        _orig: Original EmailField.to_python method.
+
+                    Returns:
+                        Normalized lowercase ASCII email string.
+                    """
                     coerced = _orig(value)
                     return normalize_email(coerced)
 
@@ -70,6 +95,18 @@ class SafeTextMixin:
                     _fname=field_name,
                     _form_cls=self.__class__.__name__,
                 ):
+                    """Coerce a text field value, apply NFKC safety checks, and log mixed scripts.
+
+                    Args:
+                        value: Raw submitted text value.
+                        _orig: Original CharField.to_python method.
+                        _multiline: Whether newline and tab characters are permitted.
+                        _fname: Form field name for security telemetry.
+                        _form_cls: Form class name for security telemetry.
+
+                    Returns:
+                        NFKC-normalized text string.
+                    """
                     coerced = _orig(value)
                     if not coerced:
                         return coerced
@@ -87,7 +124,23 @@ class SafeTextMixin:
 
 
 def password_was_used_recently(user, raw_password):
-    """Return True if raw_password matches the current password or recent history (AUTH-06)."""
+    """Check whether raw_password matches the user's current or recent passwords.
+
+    Checks user.check_password() and the latest password_history_count rows in
+    kura.PasswordHistory using the live SecurityPolicy configuration.
+
+    Who can use it:
+        PasswordChangeForm and PasswordResetConfirmForm in kura.forms.
+    Security:
+        Blocks password reuse across recent password rotations.
+
+    Args:
+        user: kura.User instance whose password history is checked.
+        raw_password: Candidate plaintext password.
+
+    Returns:
+        True if raw_password matches the current or a recent password, else False.
+    """
     if user.check_password(raw_password):
         return True
     history_limit = get_security_policy()["password_history_count"]
@@ -99,7 +152,24 @@ def password_was_used_recently(user, raw_password):
 
 
 def validate_password_policy(raw_password, user=None):
-    """Validate raw_password against Django validators and the live SecurityPolicy min length."""
+    """Validate raw_password against Django validators and SecurityPolicy min length.
+
+    Runs Django's configured AUTH_PASSWORD_VALIDATORS and then checks
+    len(raw_password) against SecurityPolicy.min_password_length from
+    PostgreSQL.
+
+    Who can use it:
+        PasswordChangeForm and PasswordResetConfirmForm in kura.forms.
+    Security:
+        Enforces password complexity and dynamic minimum password length.
+
+    Args:
+        raw_password: Candidate plaintext password.
+        user: Optional kura.User instance for similarity validation.
+
+    Raises:
+        ValidationError: If any validator or the minimum length check fails.
+    """
     validate_password(raw_password, user)
     min_length = get_security_policy()["min_password_length"]
     if len(raw_password) < min_length:
@@ -468,8 +538,9 @@ class DepartmentForm(SafeTextMixin, forms.ModelForm):
         }
 
     def __init__(self, *args, **kwargs):
+        """Restrict head_user choices to active Department Head accounts without Admin or Registrar roles."""
         super().__init__(*args, **kwargs)
-        # Only active Department Head accounts without Admin/Registrar roles may head a department.
+        # Exclude Admin and Registrar accounts to preserve separation of duties.
         self.fields["head_user"].required = False
         self.fields["head_user"].empty_label = "No head assigned"
         self.fields["head_user"].queryset = (
@@ -484,7 +555,7 @@ class DepartmentForm(SafeTextMixin, forms.ModelForm):
 
 
 class DepartmentHeadAssignForm(forms.Form):
-    """Appoint or update the Department Head for an existing department (M11)."""
+    """Appoint or update the Department Head for an existing department."""
 
     department = forms.ModelChoiceField(
         queryset=Department.objects.order_by("name"),
@@ -499,6 +570,7 @@ class DepartmentHeadAssignForm(forms.Form):
     )
 
     def __init__(self, *args, **kwargs):
+        """Populate head_user with eligible active Department Head accounts."""
         super().__init__(*args, **kwargs)
         self.fields["head_user"].queryset = (
             User.objects.filter(
@@ -577,13 +649,15 @@ class StaffCreateForm(SafeTextMixin, forms.Form):
                                   widget=forms.Select(attrs={"class": "form-select", "data-office-room": ""}))
 
     def __init__(self, *args, **kwargs):
+        """Filter the room queryset to rooms belonging to the submitted building."""
         super().__init__(*args, **kwargs)
-        # A room is valid only when it belongs to the selected building.
+        # Scope room choices to the selected building so cross-building IDs are rejected.
         building_id = self.data.get("building")
         if building_id and str(building_id).isdigit():
             self.fields["room"].queryset = Room.objects.filter(building_id=building_id).order_by("name")
 
     def clean(self):
+        """Require building and room to be selected together and fit within 100 characters."""
         cleaned = super().clean()
         if cleaned.get("building") and not cleaned.get("room"):
             self.add_error("room", "Select a room in this building.")
@@ -797,6 +871,7 @@ class CourseCreateForm(SafeTextMixin, forms.Form):
     )
 
     def __init__(self, *args, head_departments=None, **kwargs):
+        """Limit department choices to departments headed by the requesting user."""
         super().__init__(*args, **kwargs)
         if head_departments is not None:
             self._head_departments = head_departments
@@ -857,6 +932,7 @@ class CourseStaffAssignForm(forms.Form):
     )
 
     def __init__(self, *args, department=None, **kwargs):
+        """Scope instructor choices to staff belonging to the course department."""
         super().__init__(*args, **kwargs)
         if department is not None:
             self.fields["user"].queryset = self.fields["user"].queryset.filter(
@@ -865,9 +941,7 @@ class CourseStaffAssignForm(forms.Form):
 
 
 class TAAssignForm(forms.Form):
-    """
-    Form for Instructors to assign Teaching Assistants to their course.
-    """
+    """Form for Instructors to assign Teaching Assistants to their course."""
 
     # Restrict both displayed choices and submitted IDs to active teaching assistants in the course department.
     user = forms.ModelChoiceField(
@@ -881,6 +955,7 @@ class TAAssignForm(forms.Form):
     )
 
     def __init__(self, *args, department=None, **kwargs):
+        """Scope teaching assistant choices to staff belonging to the course department."""
         super().__init__(*args, **kwargs)
         if department is not None:
             self.fields["user"].queryset = self.fields["user"].queryset.filter(
@@ -1212,6 +1287,7 @@ class GradeChangeRequestForm(SafeTextMixin, forms.Form):
     )
 
     def __init__(self, *args, max_score=None, **kwargs):
+        """Attach the assessment's maximum score bound to proposed_score."""
         super().__init__(*args, **kwargs)
         self.max_score = max_score
         if max_score is not None:
@@ -1220,6 +1296,7 @@ class GradeChangeRequestForm(SafeTextMixin, forms.Form):
             self.fields["proposed_score"].widget.attrs["max"] = str(max_score)
 
     def clean_proposed_score(self):
+        """Reject any proposed_score that exceeds the assessment maximum."""
         score = self.cleaned_data.get("proposed_score")
         if score is not None and self.max_score is not None and score > self.max_score:
             raise forms.ValidationError(f"Score cannot exceed the assessment maximum of {self.max_score}.")
@@ -1269,6 +1346,7 @@ class ScheduleFilterForm(forms.Form):
     session_type = forms.ChoiceField(choices=[("", "All formats")] + list(SessionType.choices), required=False, label="Format")
 
     def __init__(self, *args, courses=None, **kwargs):
+        """Limit the course filter queryset to courses visible to the current user."""
         super().__init__(*args, **kwargs)
         # Restrict the course dropdown to the courses this user can already see.
         if courses is not None:
@@ -1293,6 +1371,7 @@ class AttendanceHistoryFilterForm(SafeTextMixin, forms.Form):
     )
 
     def __init__(self, *args, courses=None, **kwargs):
+        """Limit the course filter queryset to courses assigned to the staff member."""
         super().__init__(*args, **kwargs)
         # Limit course options to courses assigned to the staff member.
         if courses is not None:
@@ -1307,6 +1386,7 @@ class CourseGradesFilterForm(SafeTextMixin, forms.Form):
     status = forms.ChoiceField(choices=[("", "All statuses")] + list(GradeStatus.choices), required=False)
 
     def __init__(self, *args, assessments=None, **kwargs):
+        """Limit the assessment filter queryset to assessments in the current course."""
         super().__init__(*args, **kwargs)
         # Limit assessment choices to assessments belonging to this course.
         if assessments is not None:
@@ -1344,6 +1424,7 @@ class SecurityPolicyForm(forms.ModelForm):
         }
 
     def clean(self):
+        """Verify that session_idle_minutes does not exceed session_absolute_hours."""
         cleaned_data = super().clean()
         idle_minutes = cleaned_data.get("session_idle_minutes")
         absolute_hours = cleaned_data.get("session_absolute_hours")

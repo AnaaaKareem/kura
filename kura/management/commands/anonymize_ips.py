@@ -1,3 +1,9 @@
+"""Management command to anonymize historic IP addresses past the retention window.
+
+Masks IPv4 addresses to /24 and IPv6 addresses to /48 across UserSession,
+AttendanceRecord, AssessmentAttempt, and django-axes tables under
+service_rls_context() to satisfy Law 151/2020 and GDPR retention limits.
+"""
 import ipaddress
 import logging
 
@@ -10,9 +16,21 @@ from kura.permissions import service_rls_context
 
 
 def anonymize_ip_address(ip_address: str) -> str:
-    """Anonymize an IP address by zeroing out host bits while keeping a valid format.
-    IPv4 addresses are masked to /24 (e.g. 198.51.100.42 becomes 198.51.100.0).
-    IPv6 addresses are masked to /48 (e.g. 2001:db8:abcd:12::1 becomes 2001:db8:abcd::).
+    """Zero host bits of an IPv4 (/24) or IPv6 (/48) address string.
+
+    Preserves a valid IP network address string while removing per-host
+    identifying bits. Returns the input unchanged if blank or unparseable.
+
+    Who can use it:
+        Called by anonymize_ips.Command.handle() during scheduled retention runs.
+    Security:
+        Data minimization and pseudonymization of stored client IP addresses.
+
+    Args:
+        ip_address: Raw IPv4 or IPv6 address string.
+
+    Returns:
+        Masked network address string, or the original value on parse failure.
     """
     if not ip_address:
         return ip_address
@@ -30,9 +48,21 @@ def anonymize_ip_address(ip_address: str) -> str:
 
 
 class Command(BaseCommand):
+    """Anonymize stored IP addresses older than --days in PostgreSQL.
+
+    Runs inside service_rls_context() and updates UserSession,
+    AttendanceRecord, AssessmentAttempt, AccessAttempt, and AccessLog. Logs
+    retention.job_failed to kura.security on unexpected errors.
+    """
+
     help = "Anonymizes IP addresses in historic records older than the retention threshold (Law 151/2020 & GDPR compliance)."
 
     def add_arguments(self, parser):
+        """Register --days and --dry-run CLI arguments for the command.
+
+        Args:
+            parser: Django CommandParser instance.
+        """
         parser.add_argument(
             "--days",
             type=int,
@@ -46,7 +76,12 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args, **options):
-        """Mask IP addresses in old session, login, attendance, and attempt records."""
+        """Mask IP addresses in records older than the configured day cutoff.
+
+        Args:
+            *args: Unused positional CLI arguments.
+            **options: Parsed CLI options containing days and dry_run.
+        """
         days = options["days"]
         dry_run = options["dry_run"]
         cutoff = timezone.now() - timezone.timedelta(days=days)

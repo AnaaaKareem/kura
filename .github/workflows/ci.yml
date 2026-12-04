@@ -98,7 +98,7 @@ jobs:
         run: |
           python manage.py collectstatic --noinput --clear --ignore=admin --ignore=django_otp --ignore=otp_totp
 
-      - name: Run Full Test Suite with PostgreSQL 17 (423 tests)
+      - name: Run Full Test Suite with PostgreSQL 17 (433 tests)
         env:
           DEBUG: "True"
           VAULT_ENABLED: "False"
@@ -112,16 +112,7 @@ jobs:
           DB_SSL_MODE: ""
           SECRET_KEY: ci-test-secret-key-not-for-production-environment
         run: |
-          python manage.py test \
-            kura \
-            kura.tests_security_leads_part1 \
-            kura.tests_security_leads_part2 \
-            kura.tests_security_routes \
-            kura.tests_security_gaps \
-            kura.tests_signatures \
-            kura.tests_owasp_regression \
-            kura.tests_final_gaps \
-            --noinput
+          python manage.py test kura --noinput
 
       - name: Verify Django Production Deploy Checks
         env:

@@ -1,5 +1,4 @@
-# CrowdSec whitelist (stage s02-enrich): addresses that must NEVER be banned.
-# Banning them would cut Kura off from itself or lock admins out.
+# Exempt loopback and internal Kura Docker subnets from CrowdSec IP bans so internal traffic and admins are never blocked.
 name: kura/internal-whitelist
 description: "Never ban Kura's own internal addresses"
 whitelist:

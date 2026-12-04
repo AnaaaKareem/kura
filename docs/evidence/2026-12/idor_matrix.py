@@ -38,7 +38,7 @@ from kura.models import (  # noqa: E402
     User,
 )
 from kura.permissions import service_rls_context  # noqa: E402
-from kura.tests_security_fixtures import create_authenticated_client  # noqa: E402
+from kura.tests import create_authenticated_client  # noqa: E402
 
 
 def _ensure_onboarded_mfa(user):

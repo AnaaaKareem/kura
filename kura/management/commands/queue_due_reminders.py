@@ -1,15 +1,8 @@
-"""
-Queues "due in 24 hours" reminder emails.
+"""Management command to enqueue 24-hour assessment due-date reminder emails.
 
-Run it every hour (host crontab):
-    0 * * * *  cd /path/to/kura && docker compose exec -T web python manage.py queue_due_reminders
-
-It finds every assessment that is already open, visible to students, and due
-within the next 24 hours, and queues one reminder for each actively enrolled
-student who has not submitted yet. send_queued_emails then sends them.
-Each reminder's event_key is "reminder-24h:<assessment>:<student>", so the
-database refuses a second copy: running this every hour (or twice by mistake)
-never sends a student the same reminder twice.
+Runs under service_rls_context(), queries open assessments in published courses
+due within 24 hours, skips students who already submitted or restricted data
+processing, and inserts deduplicated OutgoingEmail rows via queue_email().
 """
 
 from django.conf import settings
@@ -23,9 +16,21 @@ from kura.views import queue_email
 
 
 class Command(BaseCommand):
+    """Queue 24-hour deadline reminders into OutgoingEmail for unsubmitted students.
+
+    Uses unique event_key values ("reminder-24h:<assessment>:<student>") so
+    hourly runs never send duplicate reminders.
+    """
+
     help = "Queues reminder emails for assessments due in the next 24 hours."
 
     def handle(self, *args, **options):
+        """Scan upcoming assessments and enqueue reminder emails for eligible students.
+
+        Args:
+            *args: Unused positional CLI arguments.
+            **options: Parsed CLI options.
+        """
         now = timezone.now()
         queued_count = 0
 

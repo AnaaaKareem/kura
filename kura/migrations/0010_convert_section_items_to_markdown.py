@@ -13,6 +13,11 @@ class MarkdownConverter(HTMLParser):
 
     def __init__(self):
         # Keep the output, nested lists, links, and code-block state while parsing.
+        """Run migration helper __init__.
+
+        Args:
+            self: Parameter passed by Django migration runner.
+        """
         super().__init__(convert_charrefs=True)
         self.parts = []
         self.lists = []
@@ -21,6 +26,13 @@ class MarkdownConverter(HTMLParser):
 
     def handle_starttag(self, tag, attributes):
         # Translate the old block and inline tags into readable Markdown markers.
+        """Run migration helper handle_starttag.
+
+        Args:
+            self: Parameter passed by Django migration runner.
+            tag: Parameter passed by Django migration runner.
+            attributes: Parameter passed by Django migration runner.
+        """
         if tag in ("p", "blockquote", "tr"):
             self.parts.append("\n\n")
             if tag == "blockquote":
@@ -55,6 +67,12 @@ class MarkdownConverter(HTMLParser):
 
     def handle_endtag(self, tag):
         # Close formatting markers without discarding the content inside them.
+        """Run migration helper handle_endtag.
+
+        Args:
+            self: Parameter passed by Django migration runner.
+            tag: Parameter passed by Django migration runner.
+        """
         if tag in ("strong", "b"):
             self.parts.append("**")
         elif tag in ("em", "i"):
@@ -74,6 +92,12 @@ class MarkdownConverter(HTMLParser):
 
     def handle_data(self, data):
         # Escape Markdown punctuation from old plain text so it keeps its meaning.
+        """Run migration helper handle_data.
+
+        Args:
+            self: Parameter passed by Django migration runner.
+            data: Parameter passed by Django migration runner.
+        """
         if not self.in_pre:
             for character in ("\\", "*", "_", "[", "]", "`", "<", ">"):
                 data = data.replace(character, "\\" + character)
@@ -106,6 +130,10 @@ def restore_html(apps, schema_editor):
 
 
 class Migration(migrations.Migration):
+    """Apply migration operations for 0010_convert_section_items_to_markdown.py.
+
+    Executes RunPython against PostgreSQL.
+    """
     dependencies = [("kura", "0009_admin_course_and_session_permissions")]
 
     operations = [migrations.RunPython(convert_items, restore_html)]

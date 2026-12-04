@@ -1,7 +1,4 @@
-# Grafana Datasources Provisioning (datasources.yml)
-# Automatically connects Grafana to Prometheus (metrics), Loki (logs) and Alertmanager (active alerts and silences).
-# All three are reached over the internal observability network; none of them publishes a host port.
-
+# Provision Grafana datasources for Prometheus, Loki, and Alertmanager over the internal observability network.
 apiVersion: 1
 
 datasources:

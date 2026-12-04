@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
-# Verify web container egress allowlist from the running stack.
-# Expects https://example.com to fail (blocked) and https://api.pwnedpasswords.com/range/ABCDE to succeed.
+# Exit on command failure, unset variables, or pipeline errors.
 set -euo pipefail
 
+# Move to the repository root so docker compose finds docker-compose.yml.
 cd "$(dirname "$0")/.."
 
+# Locate the Python binary inside the running web container.
 PY_BIN="/python/bin/python3"
 if ! docker compose exec -T web test -x "$PY_BIN" 2>/dev/null; then
     PY_BIN="python3"
 fi
 
+# Verify that the host nftables egress allowlist blocks https://example.com from the web container.
 echo "[1/3] Checking blocked destination (https://example.com)..."
 if docker compose exec -T web "$PY_BIN" -c '
 import sys, urllib.request
@@ -25,6 +27,7 @@ except Exception as err:
     exit 1
 fi
 
+# Verify that the web container can reach the allowlisted HaveIBeenPwned range API and gets HTTP 200.
 echo "[2/3] Checking allowlisted destination (https://api.pwnedpasswords.com/range/ABCDE)..."
 docker compose exec -T web "$PY_BIN" -c '
 import sys, urllib.request
@@ -39,6 +42,7 @@ with urllib.request.urlopen(req, timeout=5) as resp:
     print(f"ALLOWED_OK status={resp.status}")
 '
 
+# Display the nftables inet kura_host web_egress chain packet counters when root or passwordless sudo is available.
 echo "[3/3] Inspecting web_egress nftables chain counters..."
 if [ "$(id -u)" -eq 0 ]; then
     nft list chain inet kura_host web_egress

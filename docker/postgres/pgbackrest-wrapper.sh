@@ -1,6 +1,5 @@
 #!/bin/sh
-# Wrapper placed at /usr/local/bin/pgbackrest ahead of /usr/bin/pgbackrest (W2).
-# Loads PGBACKREST_REPO1_CIPHER_PASS from the Docker secret when unset so `docker compose exec db pgbackrest ...` and cron jobs use the real secret.
+# Exit on command failure or unset variables.
 set -eu
 
 # Backups are encrypted by pgBackRest. The key lives in a Docker secret file, never in the image

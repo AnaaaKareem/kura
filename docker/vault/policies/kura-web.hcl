@@ -1,12 +1,4 @@
-# Vault policy "kura-web": what Django is allowed to do in Vault.
-# Vault denies everything that is not listed here.
-# Django may ONLY:
-# - ask Vault to encrypt or decrypt data with the "kura-mfa" key,
-# - ask Vault to wrap and unwrap per-file data keys with the "kura-files" key, and
-# - ask for a new temporary database user (15 minutes, kura_app permissions).
-# It cannot read or export the key, rotate it, read other secrets, change the database connection, see vault_admin's password, or change any policy.
-
-# Encrypt an authenticator (TOTP) seed before it is saved in User.mfa_secret.
+# Encrypt an authenticator TOTP seed via Vault Transit before saving to User.mfa_secret.
 path "transit/encrypt/kura-mfa" {
   capabilities = ["update"]
 }

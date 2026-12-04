@@ -369,6 +369,10 @@ CREATE POLICY assessment_attempts_delete ON assessment_attempts
 
 
 class Migration(migrations.Migration):
+    """Apply migration operations for 0029_strip_to_security_core.py.
+
+    Executes RunSQL, RemoveField, DeleteModel, AddField, AlterField, RemoveConstraint, CreateModel against PostgreSQL.
+    """
     dependencies = [
         ("kura", "0028_security_policy_and_gdpr_fields"),
     ]

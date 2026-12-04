@@ -1,3 +1,7 @@
+"""Django migration 0025: submission hash immutability trigger.
+
+Applies PostgreSQL migration operations (RunSQL) for the kura app.
+"""
 from django.db import migrations
 
 
@@ -27,6 +31,10 @@ DROP FUNCTION IF EXISTS protect_submission_hash();
 
 class Migration(migrations.Migration):
 
+    """Apply migration operations for 0025_submission_hash_immutability_trigger.py.
+
+    Executes RunSQL against PostgreSQL.
+    """
     dependencies = [
         ("kura", "0024_non_empty_reason_constraints"),
     ]

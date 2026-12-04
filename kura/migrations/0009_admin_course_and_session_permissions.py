@@ -1,3 +1,7 @@
+"""Django migration 0009: admin course and session permissions.
+
+Applies PostgreSQL migration operations (RunPython) for the kura app.
+"""
 from django.db import migrations
 
 
@@ -81,6 +85,10 @@ def restore_previous_permissions(apps, schema_editor):
 
 
 class Migration(migrations.Migration):
+    """Apply migration operations for 0009_admin_course_and_session_permissions.py.
+
+    Executes RunPython against PostgreSQL.
+    """
     dependencies = [
         ("kura", "0008_expand_upload_mime_allowlist"),
     ]

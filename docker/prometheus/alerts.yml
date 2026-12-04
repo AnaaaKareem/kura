@@ -1,8 +1,4 @@
-# Prometheus Alerting Rules (alerts.yml)
-# Infrastructure alerting rules for Kura, one group per concern.
-# Every rule has a `severity` (critical = phone call, warning = check in the morning) and a plain-English `summary` and `description`, which are the texts the owner receives by email and Telegram (WP4 of docs/INFRASTRUCTURE_HANDOFF.md).
-# Metric names that do not exist yet come from later work (blackbox and node exporter in WP3, textfile metrics in WP11); the thresholds follow the handoff table so the alerts start working as soon as those metrics appear.
-
+# Prometheus alerting rule groups forwarded to Alertmanager (alertmanager:9093) for availability, security, and capacity monitoring.
 groups:
   # Availability: the site itself, Vault and every monitored container.
   - name: availability

@@ -1,26 +1,9 @@
-"""
-Draws Kura's secure architecture diagram as a PNG picture.
+"""Generate the Kura system architecture PNG diagram using diagrams and Graphviz.
 
-How to run it (from the project folder):
-
-    python architecture.py
-
-It writes:
-    docs/Kura Secure Learning Management System/kuras_secure_architecture.png
-which is the picture shown in the specification's "System architecture" section.
-
-Needs (development only, NOT in requirements.txt, never installed in the
-Docker image or used by CI):
-    - the Python package "diagrams" (pip install diagrams)
-    - Graphviz, the program that lays the picture out (brew install graphviz)
-
-How to read the picture:
-    - Each box with a title (a "cluster") is one layer of the system.
-    - Each arrow is a connection. Its label says the protocol and, where it
-      matters, the security on it (TLS, mTLS, AppRole, ...).
-    - Solid arrows show configured traffic; deployments still need valid
-      credentials and live delivery checks. Dashed arrows are optional or
-      manual (the host firewall bouncer package, local scans, local builds).
+Writes docs/Kura Secure Learning Management System/kuras_secure_architecture.png
+showing the host firewall, nginx, Coraza WAF, Gunicorn/Django, PostgreSQL,
+Vault, ClamAV, pgBackRest, CrowdSec, and the Grafana/Loki/Prometheus/Alertmanager
+observability stack.
 """
 
 import os

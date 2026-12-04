@@ -1,14 +1,8 @@
-"""
-Prints Kura's application numbers in Prometheus text format.
+"""Management command to export Kura application counts in Prometheus text format.
 
-The host cron job saves the output into the metrics folder that Alloy reads
-(the "textfile" collector), so Prometheus can graph and alert on them:
-
-    docker compose exec -T web python manage.py write_app_metrics > var/metrics/kura_app.prom.tmp
-    mv var/metrics/kura_app.prom.tmp var/metrics/kura_app.prom
-
-(writing to .tmp first and then renaming means Alloy never reads half a file).
-Only COUNTS are printed: no names, emails, IDs or any other personal data.
+Queries OutgoingEmail, QuarantinedFile, and UserSession in PostgreSQL and
+writes gauge and counter metrics to stdout for Alloy's textfile collector.
+Prints aggregate counts only and never outputs personal data.
 """
 
 from django.core.management.base import BaseCommand
@@ -23,9 +17,21 @@ from kura.models import (
 
 
 class Command(BaseCommand):
+    """Emit aggregate Kura operational metrics in Prometheus exposition format.
+
+    Reads OutgoingEmail, QuarantinedFile, and UserSession counts from
+    PostgreSQL for scraping by Alloy and Prometheus.
+    """
+
     help = "Prints application metrics (counts only) in Prometheus text format."
 
     def handle(self, *args, **options):
+        """Query aggregate operational counts and write Prometheus HELP/TYPE/value lines.
+
+        Args:
+            *args: Unused positional CLI arguments.
+            **options: Parsed CLI options.
+        """
         now = timezone.now()
 
         # Emails still waiting to be sent, and how long the oldest has waited.

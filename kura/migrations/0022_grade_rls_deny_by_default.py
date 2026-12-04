@@ -1,3 +1,7 @@
+"""Django migration 0022: grade rls deny by default.
+
+Applies PostgreSQL migration operations (RunSQL) for the kura app.
+"""
 from django.db import migrations
 
 
@@ -126,6 +130,10 @@ CREATE POLICY grade_isolation_policy ON grades
 
 
 class Migration(migrations.Migration):
+    """Apply migration operations for 0022_grade_rls_deny_by_default.py.
+
+    Executes RunSQL against PostgreSQL.
+    """
     dependencies = [
         ("kura", "0021_grade_appeal_unique_pending"),
     ]

@@ -1,7 +1,4 @@
-// Alloy collects Docker container logs and Nginx's rotated access/error files.
-// Only service, stream, and level become Loki labels; request details remain structured metadata so user, path, and address values do not create streams.
-
-// Keep Alloy's own diagnostics readable in Docker's container log.
+// Emit Alloy diagnostic logs at info level in logfmt to Docker stdout.
 logging {
   level  = "info"
   format = "logfmt"

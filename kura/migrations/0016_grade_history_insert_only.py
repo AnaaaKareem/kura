@@ -1,3 +1,7 @@
+"""Django migration 0016: grade history insert only.
+
+Applies PostgreSQL migration operations (RunSQL) for the kura app.
+"""
 # Makes the grade history (the grade audit log) insert-only for the web app.
 # Django logs in to PostgreSQL as short-lived users that Vault creates as members of the kura_app role, so they have exactly kura_app's permissions.
 # Kura's code only ever adds rows to grade_history; it never changes or removes them.
@@ -19,6 +23,10 @@ GRANT UPDATE, DELETE ON grade_history TO kura_app;
 
 
 class Migration(migrations.Migration):
+    """Apply migration operations for 0016_grade_history_insert_only.py.
+
+    Executes RunSQL against PostgreSQL.
+    """
     dependencies = [
         ("kura", "0015_outgoing_emails"),
     ]

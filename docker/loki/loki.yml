@@ -1,8 +1,4 @@
-# Grafana Loki Configuration (loki.yml)
-# High-efficiency, tamper-resistant log aggregator.
-# Security & Regulatory Compliance:
-# Enforces a mandatory 180-day retention period (4320h) in compliance with the Egyptian Anti-Cybercrime Law (Law No. 175 of 2018, Art. 2) and LMS specification.
-
+# Run Loki in single-tenant mode without X-Scope-OrgID headers on the private observability network.
 auth_enabled: false
 
 server:

@@ -1,30 +1,8 @@
 #!/usr/bin/env bash
-# security-tests.sh: run every security check used on Kura from one place.
-#
-#   ./security-tests.sh                 default group: static checks and the Django suite (unattended)
-#   ./security-tests.sh --stack         also run the checks that need the Docker stack to be up
-#   ./security-tests.sh --active        also run the active scanners (localhost only, noisy)
-#   ./security-tests.sh --only NAME     run one step, for example --only ruff
-#   ./security-tests.sh --list          list the steps and exit
-#
-# How it behaves:
-#   - Each step writes its own log to docs/evidence/<date>/<number>_<step>.txt.
-#   - A failing step never stops the run. A summary table is printed at the end.
-#   - A step whose tool is missing is marked SKIP, not FAIL.
-#   - The exit code is 1 if any step failed, otherwise 0.
-#   - The scripts never run against anything except this machine (the active scanners
-#     refuse any target that is not localhost) and never print secrets.
-#
-# Settings you can override through the environment:
-#   PYTHON            Python to use (default: .venv/bin/python, then python3)
-#   TEST_DB_PORT      port for the throwaway PostgreSQL 17 container (default: auto-picked free loopback port)
-#   ZAP_PASSWORD      demo account password, required by the ZAP step (see scripts/zap-baseline.sh)
-#   ACTIVE_TARGET     host for the active scanners (default: localhost)
-#   FFUF_WORDLIST     wordlist for ffuf
-#   HYDRA_USER, HYDRA_WORDLIST   account and password list for the Hydra lockout test
-#   SQLMAP_COOKIE     session cookie for the authenticated sqlmap run (never stored in the log)
+# Fail on unset variables and pipeline errors; individual security test steps handle their own exit codes.
 set -uo pipefail
 
+# Move to the repository root so manage.py, scripts/, and docs/evidence/ resolve relative to this script.
 cd "$(dirname "$0")"
 
 GROUPS_TO_RUN="default"
@@ -49,6 +27,7 @@ PY="${PYTHON:-}"
 VENV_BIN="$(dirname "$PY")"
 # Security: leave unset by default so Docker assigns a free ephemeral loopback port,
 # avoiding collisions with production ports or local dev/test containers (e.g. 55432).
+# Use a PID-scoped throwaway Postgres container name and always remove it on script exit.
 TEST_DB_PORT="${TEST_DB_PORT:-}"
 TEST_DB_NAME="kura-security-test-db-$$"
 cleanup_test_db() {
@@ -97,6 +76,7 @@ django_env() {
     export SECRET_KEY=local-test-secret-key-not-for-production-min-50-chars-long
 }
 
+# Refuse active security scans against any host other than localhost or loopback.
 local_only_target() {
     case "$ACTIVE_TARGET" in localhost | 127.0.0.1 | ::1) return 0 ;; esac
     echo "Refusing to scan '$ACTIVE_TARGET'. The active scanners only run against localhost."
@@ -119,7 +99,7 @@ step_deploy_check() {
 }
 
 step_django_suite() {
-    # Starts a throwaway PostgreSQL 17 (never the Compose database), runs every test module, removes it.
+    # Starts a throwaway PostgreSQL 17 (never the Compose database), runs the test suite, removes it.
     need docker || return $?
     cleanup_test_db
     # Security: bind strictly to loopback (127.0.0.1); an empty host port tells Docker to pick an
@@ -141,6 +121,7 @@ step_django_suite() {
         return 1
     fi
     django_env "$db_port"
+    # Wait up to 20 seconds for PostgreSQL inside the throwaway container to accept connections.
     local ready=0
     for _ in $(seq 1 40); do
         if docker exec "$TEST_DB_NAME" pg_isready -h 127.0.0.1 -U kura-admin -d kura > /dev/null 2>&1; then
@@ -160,10 +141,7 @@ step_django_suite() {
         "$PY" manage.py collectstatic --noinput --clear --ignore=admin --ignore=django_otp --ignore=otp_totp || rc=1
     fi
     if [ "$rc" = 0 ]; then
-        "$PY" manage.py test kura kura.tests_security_leads_part1 kura.tests_security_leads_part2 \
-            kura.tests_security_routes kura.tests_security_gaps kura.tests_signatures \
-            kura.tests_owasp_regression kura.tests_final_gaps kura.tests_mfa_reset \
-            kura.tests_security_review --noinput -v 2 2>&1 \
+        "$PY" manage.py test kura --noinput -v 2 2>&1 \
             | grep -vE '^time=' | sed -E 's/(session|csrf|token)[a-z_]*=[A-Za-z0-9_-]{16,}/\1=<redacted>/Ig'
         rc="${PIPESTATUS[0]}"
     fi
@@ -195,13 +173,27 @@ step_trivy_config() {
 
 step_gitleaks() {
     # Scans the full git history with the project's .gitleaks.toml. Values are redacted.
+    local opts=(--redact --no-banner --no-color --verbose --log-opts=--all) out rc
     if command -v gitleaks > /dev/null 2>&1; then
-        gitleaks detect --source . --config .gitleaks.toml --redact --log-opts="--all"
+        out=$(gitleaks detect --source . --config .gitleaks.toml "${opts[@]}" 2>&1)
+        rc=$?
     else
         need docker || return $?
-        docker run --rm -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:latest detect --source /repo \
-            --config /repo/.gitleaks.toml --redact --log-opts="--all"
+        # In a git worktree the history lives outside this folder; mount it at the same path.
+        local gitdir
+        gitdir=$(git rev-parse --path-format=absolute --git-common-dir) || return 1
+        out=$(docker run --rm -v "$PWD:/repo:ro" -v "$gitdir:$gitdir:ro" ghcr.io/gitleaks/gitleaks:latest             detect --source /repo --config /repo/.gitleaks.toml "${opts[@]}" 2>&1)
+        rc=$?
     fi
+    printf '%s
+' "$out"
+    # gitleaks exits 0 even when git fails, so an empty scan must not count as a pass.
+    if printf '%s
+' "$out" | grep -Eq '(^| )0 commits scanned'; then
+        echo "FAIL: no commits were scanned"
+        return 1
+    fi
+    return "$rc"
 }
 
 step_compose_config() {
@@ -228,10 +220,14 @@ step_nft_syntax() {
 
 # ---------- stack group: needs the Docker stack to be up ----------
 
+zap_password_available() {
+    [ -n "${ZAP_PASSWORD:-}" ] || [ -r "${ZAP_PASSWORD_FILE:-$HOME/.config/kura/zap-demo-password}" ]
+}
+
 step_zap_baseline() {
     # Authenticated passive ZAP scan. Needs the stack, seeded demo data and ZAP_PASSWORD.
     need docker || return $?
-    [ -n "${ZAP_PASSWORD:-}" ] || { echo "SKIP: set ZAP_PASSWORD to the demo account password"; return 77; }
+    zap_password_available || { echo "SKIP: set ZAP_PASSWORD or create ~/.config/kura/zap-demo-password"; return 77; }
     scripts/zap-baseline.sh
 }
 
@@ -266,6 +262,18 @@ step_egress_firewall() {
 }
 
 # ---------- active group: noisy scanners, localhost only ----------
+
+step_zap_full() {
+    # Authenticated active ZAP scan. Needs the stack, seeded demo data and ZAP_PASSWORD.
+    # ZAP prints PASS/WARN/FAIL per rule and a summary count, which becomes the text log.
+    need docker || return $?; local_only_target || return 1
+    zap_password_available || { echo "SKIP: set ZAP_PASSWORD or create ~/.config/kura/zap-demo-password"; return 77; }
+    scripts/zap-full.sh
+    local rc=$?
+    # 2 means warnings only, which is a valid result for the report; 1 and 3 are real failures.
+    [ "$rc" = 2 ] && rc=0
+    return "$rc"
+}
 
 step_nmap() {
     need nmap || return $?; local_only_target || return 1
@@ -314,6 +322,7 @@ run_step zap-baseline stack step_zap_baseline
 run_step trivy-images stack step_trivy_images
 run_step restore-drill stack step_restore_drill
 run_step egress-firewall stack step_egress_firewall
+run_step zap-full active step_zap_full
 run_step nmap active step_nmap
 run_step nikto active step_nikto
 run_step ffuf active step_ffuf

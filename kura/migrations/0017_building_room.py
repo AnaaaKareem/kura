@@ -1,8 +1,16 @@
+"""Django migration 0017: building room.
+
+Applies PostgreSQL migration operations (CreateModel) for the kura app.
+"""
 from django.db import migrations, models
 import django.db.models.deletion
 
 
 class Migration(migrations.Migration):
+    """Apply migration operations for 0017_building_room.py.
+
+    Executes CreateModel against PostgreSQL.
+    """
     dependencies = [("kura", "0016_grade_history_insert_only")]
 
     operations = [

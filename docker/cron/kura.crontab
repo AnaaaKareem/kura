@@ -1,9 +1,4 @@
-# Kura's scheduled jobs.
-# Install into ROOT's crontab on the VM:
-#     sudo crontab docker/cron/kura.crontab
-# (root is needed by the certificate renewal, which rewrites keys owned by container users).
-# Every job runs through run-job.sh, which records its last success and exit code as metrics for Prometheus (alerts in WP4).
-# Logs: /var/log/kura/<job>.log, rotated by docker/cron/kura.logrotate.
+# Use /bin/sh and standard system PATH for all scheduled Kura maintenance jobs in root's crontab.
 SHELL=/bin/sh
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 # CHANGE if Kura lives somewhere else on the VM.

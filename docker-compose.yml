@@ -218,6 +218,8 @@ services:
         condition: service_healthy
       vault:
         condition: service_healthy
+      vault-unseal:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "python", "-c", "import os, ssl, urllib.request; mtls = os.environ.get('MTLS_ENABLED', 'False').lower() in ('true', '1'); ctx = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile='/certs/internal/ca.crt') if mtls else None; ctx.load_cert_chain('/certs/internal/web.crt', '/certs/internal/web.key') if mtls else None; ctx.check_hostname = False if mtls else None; urllib.request.urlopen('https://127.0.0.1:8443/login/' if mtls else 'http://127.0.0.1:8000/login/', context=ctx)"]
       interval: 15s
@@ -873,7 +875,7 @@ services:
       start_period: 15s
 
   # Secrets & Cryptographic Management (HashiCorp Vault) Encrypts authenticator (TOTP) seeds with its Transit engine; Django only ever stores the ciphertext. HTTPS only (certificate from our internal CA).
-  # Set up once with ./setup.sh vault-init, and unsealed by hand after each restart (see docker/vault/README.md).
+  # Set up once with ./setup.sh vault-init. After a restart it is unsealed by hand, or by vault-unseal below.
   # Isolated on backend.
   vault:
     image: hashicorp/vault:2.2.1@sha256:962a92876e168d68eaaa24b0b8b49bbce1cb63024060a67bba95cd158a366fc2
@@ -920,6 +922,50 @@ services:
       test: ["CMD-SHELL", "vault status > /dev/null; [ $$? -le 2 ]"]
       interval: 15s
       timeout: 5s
+      start_period: 10s
+
+  # Opt-in auto-unseal for the single-host demo: ./setup.sh vault-auto-unseal puts the unseal key in a file outside the repository.
+  # Healthy when Vault is unsealed, or when there is no key file (manual unseal, as before).
+  vault-unseal:
+    image: hashicorp/vault:2.2.1@sha256:962a92876e168d68eaaa24b0b8b49bbce1cb63024060a67bba95cd158a366fc2
+    logging: *default-logging
+    container_name: kura-vault-unseal
+    restart: unless-stopped
+    user: "100:1000"
+    entrypoint: ["/bin/sh", "/unseal.sh"]
+    read_only: true
+    tmpfs:
+      - /tmp:size=1M,mode=1777
+    environment:
+      VAULT_ADDR: "https://vault:8200"
+      VAULT_CACERT: "/vault/tls/ca.crt"
+      HOME: /tmp
+    volumes:
+      - ./docker/vault/unseal.sh:/unseal.sh:ro
+      - ./certs/internal/ca.crt:/vault/tls/ca.crt:ro
+      # The folder, not the file: a missing file would otherwise be created as a folder.
+      - ${KURA_UNSEAL_DIR:-/etc/kura/unseal}:/unseal:ro
+    depends_on:
+      vault:
+        condition: service_healthy
+    networks:
+      - backend
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 128m
+    cpus: 0.2
+    deploy:
+      resources:
+        limits:
+          cpus: "0.2"
+          memory: 128M
+    healthcheck:
+      test: ["CMD-SHELL", "[ ! -f /unseal/key ] || vault status > /dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
       start_period: 10s
 
 # frontend receives external traffic through Nginx.

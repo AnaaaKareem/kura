@@ -1,12 +1,8 @@
 #!/usr/bin/env bash
-# Kura LMS - Disaster Recovery & Point-In-Time Recovery (PITR) Script
-# Restores PostgreSQL to a specific timestamp in the past by decrypting the base backup and replaying Write-Ahead Logs (WAL) up to the exact target time.
-# Usage:
-#   ./restore.sh "2026-11-01 12:00:00"
-#   ./restore.sh latest
-
+# Exit on command failure, unset variables, or pipeline errors.
 set -euo pipefail
 
+# Configure pgBackRest stanza name, config path, Docker secret path, and target timestamp (default: latest).
 STANZA="kura"
 CONFIG_FILE="/etc/pgbackrest/pgbackrest.conf"
 KEY_FILE="/run/secrets/backup_encryption_key"

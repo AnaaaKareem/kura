@@ -1,7 +1,4 @@
-# HashiCorp Vault server configuration for Kura
-
-# Encrypted data is kept in files on the kura_vault_data volume.
-# Everything Vault writes there is encrypted with its master key, which only exists in memory after an operator unseals Vault with the unseal key.
+# Store encrypted Vault backend data on the kura_vault_data Docker volume.
 storage "file" {
   path = "/vault/file"
 }

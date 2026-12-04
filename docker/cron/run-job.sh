@@ -1,7 +1,5 @@
 #!/bin/sh
-
-# Run a scheduled command from the project directory and record its result.
-# KURA_METRICS_DIR is overridable so the wrapper can be tested without the VM.
+# Fail on unset variables while preserving the wrapped command's exit code for Prometheus metrics.
 set -u
 
 # Only simple names are allowed in file paths and Prometheus labels.

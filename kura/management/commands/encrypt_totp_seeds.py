@@ -1,16 +1,9 @@
-"""
-Moves existing authenticator (TOTP) seeds into Vault.
+"""Management command to migrate confirmed TOTP seeds into Vault Transit.
 
-Before stage 2, each seed was stored in plain text in TOTPDevice.key. Now the
-seed must only exist as Vault ciphertext in User.mfa_secret. This command, for
-every confirmed authenticator whose user has no mfa_secret yet:
-  1. asks Vault to encrypt the old seed and saves the ciphertext in User.mfa_secret,
-  2. replaces TOTPDevice.key with a random placeholder.
-The user's authenticator app keeps working, because the seed itself is unchanged.
-
-Run it once after Vault is set up and unsealed:
-    docker compose exec web python manage.py encrypt_totp_seeds
-Running it again is safe: users who already have mfa_secret are skipped.
+For every confirmed django-otp TOTPDevice whose User.mfa_secret is empty,
+encrypts the seed through kura.views.encrypt_mfa_secret() into User.mfa_secret
+and replaces TOTPDevice.key with a random placeholder inside a single database
+transaction.
 """
 
 from django.core.exceptions import ValidationError
@@ -23,9 +16,24 @@ from kura.views import encrypt_mfa_secret
 
 
 class Command(BaseCommand):
+    """Encrypt confirmed TOTPDevice seeds into User.mfa_secret using Vault Transit.
+
+    Skips users who already have User.mfa_secret populated so repeated runs are
+    idempotent.
+    """
+
     help = "Encrypts existing authenticator seeds with Vault and removes them from TOTPDevice.key."
 
     def handle(self, *args, **options):
+        """Migrate confirmed plaintext TOTP seeds into Vault-encrypted User.mfa_secret.
+
+        Args:
+            *args: Unused positional CLI arguments.
+            **options: Parsed CLI options.
+
+        Raises:
+            CommandError: If Vault cannot encrypt a seed during migration.
+        """
         moved_count = 0
 
         # Only confirmed authenticators matter: unconfirmed ones get a fresh seed the next time the user opens the MFA setup page.

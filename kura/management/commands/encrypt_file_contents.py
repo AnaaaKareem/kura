@@ -1,11 +1,8 @@
-"""
-Encrypts uploaded file contents saved before hybrid file encryption was enabled.
+"""Management command to encrypt legacy plaintext FileContent rows with Vault.
 
-Run it once after deploying with Vault running and the kura-files key created:
-    docker compose exec web python manage.py encrypt_file_contents
-
-Rows already at encryption_version=1 are skipped, so running it again is safe.
-Only counts are printed, never keys, nonces, or file contents.
+Reads FileContent rows at encryption_version=0 in batches of 100, encrypts each
+blob with AES-256-GCM and a Vault Transit RSA-4096 wrapped data key via
+kura.views.encrypt_file_content(), and saves the ciphertext back to PostgreSQL.
 """
 
 from django.conf import settings
@@ -17,9 +14,23 @@ from kura.views import encrypt_file_content
 
 
 class Command(BaseCommand):
+    """Encrypt unencrypted FileContent blobs in PostgreSQL using Vault Transit.
+
+    Requires VAULT_ENABLED=True so legacy rows are never re-saved as plaintext.
+    """
+
     help = "Encrypts legacy plaintext FileContent rows with AES-256-GCM + Vault RSA-4096 key wrapping."
 
     def handle(self, *args, **options):
+        """Encrypt all encryption_version=0 FileContent rows in batches of 100.
+
+        Args:
+            *args: Unused positional CLI arguments.
+            **options: Parsed CLI options.
+
+        Raises:
+            CommandError: If VAULT_ENABLED is False.
+        """
         if not getattr(settings, "VAULT_ENABLED", False):
             raise CommandError("Vault is disabled (VAULT_ENABLED is False), so nothing was encrypted.")
 

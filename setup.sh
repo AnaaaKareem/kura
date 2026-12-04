@@ -1,14 +1,5 @@
 #!/usr/bin/env bash
-# setup.sh: one script for setting up and running Kura on the Ubuntu Server VM.
-#     ./setup.sh help                 list every subcommand
-#     sudo ./setup.sh setup           first setup on a fresh VM
-#     sudo ./setup.sh preflight       read-only production checks
-# Options (anywhere on the command line):
-# --dry-run   print what each step would do and change nothing --force     answer YES to the confirmation of a destructive step
-# Every step is safe to run twice: work that is already done is skipped, and the script says so.
-# Destructive steps ask you to type YES first.
-# The script never runs "docker compose down -v" and never deletes a volume.
-# On Linux, private keys and secret files belong to the container user that reads them (see certs/README.md and secrets/README.md), so the commands that write or read them must run as root.
+# Exit on command failure or unset variables.
 set -eu
 
 # Work from the project folder so "docker compose" finds docker-compose.yml.
@@ -24,6 +15,9 @@ GENERATED_SECRETS="db_password backup_encryption_key django_secret_key log_hmac_
 EXTERNAL_SECRETS="telegram_bot_token telegram_chat_id vault_role_id vault_secret_id"
 # Host-only secrets written by vault-init (never mounted into a container).
 HOST_ONLY_SECRETS="vault_issuer_role_id vault_issuer_secret_id"
+# The optional unseal key file written by vault-auto-unseal. Outside the repository on purpose.
+UNSEAL_DIR="${KURA_UNSEAL_DIR:-/etc/kura/unseal}"
+UNSEAL_FILE="$UNSEAL_DIR/key"
 
 # Private keys and the container user (UID) that reads each one.
 KEY_OWNERS="db:26 web:10001 migrator:0:10002 waf:101 nginx:0 vault:100 alloy:473"
@@ -172,6 +166,8 @@ Setup
   vault-add-name N   Add service name N to Vault's kura-service certificate role
   vault-add-receipts-key  Create the ECDSA kura-receipts signing key and refresh kura-web policy
   vault-rotate-approle  Rotate Django's kura-web AppRole secret ID, destroy old accessors, restart web
+  vault-auto-unseal  Demo only: store the unseal key in /etc/kura/unseal/key so Vault unseals itself,
+                     let the web secret ID live 30 days, and rotate it
   renew-certs        Renew internal certificates from Vault and reload services (weekly cron)
   grafana-users      Check the Grafana admin login and create the read-only "viewer" account
                      (--reset-password resets both passwords to the secret files)
@@ -659,6 +655,8 @@ cmd_vault_init() {
     echo "     docker compose exec vault vault operator unseal"
     echo ""
     echo " Then restart Django so it picks up its new login:  docker compose restart web"
+    echo ""
+    echo " Demo only, to skip this after every restart:  sudo ./setup.sh vault-auto-unseal"
     echo "=============================================================================="
 }
 
@@ -695,11 +693,15 @@ obtain_temp_root_token() {
     ENCODED=""
     index=1
     while [ "$index" -le "$threshold" ]; do
-        printf "Unseal key %s of %s (input hidden): " "$index" "$threshold"
-        stty -echo 2>/dev/null || true
-        read -r key
-        stty echo 2>/dev/null || true
-        echo ""
+        if [ -r "$UNSEAL_FILE" ]; then
+            key=$(sed -n "${index}p" "$UNSEAL_FILE")
+        else
+            printf "Unseal key %s of %s (input hidden): " "$index" "$threshold"
+            stty -echo 2>/dev/null || true
+            read -r key
+            stty echo 2>/dev/null || true
+            echo ""
+        fi
         # Remove spaces, tabs and line breaks that often come along when pasting.
         key=$(printf '%s' "$key" | tr -d ' \t\r\n')
         out=$(printf '%s' "$key" | vault_cli write -format=json sys/generate-root/update key=- nonce="$NONCE")
@@ -773,7 +775,7 @@ cmd_vault_rotate_approle() {
     fix_secret_file vault_secret_id
 
     say "Recreating web service to load the new secret..."
-    docker compose up -d web
+    docker compose up -d --force-recreate --no-deps web
 
     if [ -n "$OLD_ACCESSORS" ]; then
         for acc in $OLD_ACCESSORS; do
@@ -781,6 +783,75 @@ cmd_vault_rotate_approle() {
         done
         say "Destroyed previous kura-web secret ID accessor(s)"
     fi
+}
+
+# vault-auto-unseal
+
+# Opt-in, for the single-host demo only:
+# 1. store the unseal key(s) in $UNSEAL_FILE (mode 400, readable only by root and the vault user),
+# 2. start vault-unseal, which unseals Vault now and after every restart,
+# 3. raise the kura-web secret ID lifetime from 24 hours to 30 days, so the site still logs in the next day,
+# 4. mint a new secret ID and restart web.
+# To undo: delete $UNSEAL_FILE, set the lifetime back to 24h and run vault-rotate-approle.
+cmd_vault_auto_unseal() {
+    need_root vault-auto-unseal
+    if [ "${KURA_ENV:-development}" = "production" ]; then
+        die "Auto-unseal keeps the unseal key on the same disk as Vault's data. It is not allowed in production."
+    fi
+    if planned "store the unseal key in $UNSEAL_FILE, start vault-unseal, set the web secret ID lifetime to 30 days and rotate it"; then
+        return 0
+    fi
+    docker compose up -d --wait vault
+
+    if [ ! -f "$UNSEAL_FILE" ]; then
+        [ -t 0 ] || die "Run this in a terminal so the unseal key can be typed."
+        threshold=$(vault_cli status -format=json 2>/dev/null < /dev/null | python3 -c 'import json, sys; print(json.load(sys.stdin).get("t", 1))' 2>/dev/null || echo 1)
+        keys=""
+        index=1
+        while [ "$index" -le "$threshold" ]; do
+            printf "Unseal key %s of %s (input hidden): " "$index" "$threshold"
+            stty -echo
+            read -r key
+            stty echo
+            echo ""
+            key=$(printf '%s' "$key" | tr -d ' \t\r\n')
+            [ -n "$key" ] || die "Empty key. Nothing was saved."
+            keys="$keys$key
+"
+            index=$((index + 1))
+        done
+        install -d -m 755 "$UNSEAL_DIR"
+        (
+            umask 077
+            printf '%s' "$keys" > "$UNSEAL_FILE"
+        )
+        keys=""
+        key=""
+        chown 100 "$UNSEAL_FILE"  # "vault" in the Vault image
+        chmod 400 "$UNSEAL_FILE"
+        say "Saved the unseal key to $UNSEAL_FILE"
+    else
+        skip "$UNSEAL_FILE already exists (delete it to enter the key again)"
+    fi
+
+    # Recreate, so the container sees the folder just made.
+    docker compose up -d --force-recreate vault-unseal
+    if ! docker compose up -d --wait --no-recreate vault-unseal; then
+        die "Vault did not unseal. Check the key, delete $UNSEAL_FILE and run this again."
+    fi
+    if ! vault_cli status > /dev/null 2>&1; then
+        die "Vault is still sealed. Delete $UNSEAL_FILE and run this again."
+    fi
+
+    obtain_temp_root_token
+    vault_root write auth/approle/role/kura-web/secret-id-ttl secret_id_ttl=720h > /dev/null
+    say "kura-web secret IDs now last 30 days"
+    revoke_root_token
+    trap - EXIT
+
+    FORCE=1
+    cmd_vault_rotate_approle
+    say "Done. 'docker compose up -d' now unseals Vault by itself. Run 'sudo ./setup.sh vault-rotate-approle' within 30 days."
 }
 
 # vault-add-receipts-key
@@ -1773,6 +1844,7 @@ case "$COMMAND" in
     vault-add-name) cmd_vault_add_name "$ARGUMENT" ;;
     vault-add-receipts-key) cmd_vault_add_receipts_key ;;
     vault-rotate-approle) cmd_vault_rotate_approle ;;
+    vault-auto-unseal) cmd_vault_auto_unseal ;;
     renew-certs) cmd_renew_certs ;;
     grafana-users) cmd_grafana_users ;;
     preflight) cmd_preflight ;;

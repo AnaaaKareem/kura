@@ -4,6 +4,10 @@ from django.db import migrations, models
 
 
 class Migration(migrations.Migration):
+    """Apply migration operations for 0012_section_visibility.py.
+
+    Executes AddField against PostgreSQL.
+    """
     dependencies = [("kura", "0011_search_cache_table")]
 
     operations = [

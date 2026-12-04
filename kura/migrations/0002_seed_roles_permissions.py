@@ -1,7 +1,17 @@
+"""Django migration 0002: seed roles permissions.
+
+Applies PostgreSQL migration operations (RunPython) for the kura app.
+"""
 from django.db import migrations
 
 
 def seed_roles_and_permissions(apps, schema_editor):
+    """Apply data migration step seed_roles_and_permissions in PostgreSQL.
+
+    Args:
+        apps: Historical Django app registry for this migration.
+        schema_editor: Active Django PostgreSQL schema editor.
+    """
     Role = apps.get_model('kura', 'Role')
     SystemPermission = apps.get_model('kura', 'SystemPermission')
     RolePermission = apps.get_model('kura', 'RolePermission')
@@ -93,6 +103,12 @@ def seed_roles_and_permissions(apps, schema_editor):
 
 
 def remove_roles_and_permissions(apps, schema_editor):
+    """Run migration helper remove_roles_and_permissions.
+
+    Args:
+        apps: Historical Django app registry for this migration.
+        schema_editor: Active Django PostgreSQL schema editor.
+    """
     Role = apps.get_model('kura', 'Role')
     SystemPermission = apps.get_model('kura', 'SystemPermission')
     RolePermission = apps.get_model('kura', 'RolePermission')
@@ -104,6 +120,10 @@ def remove_roles_and_permissions(apps, schema_editor):
 
 class Migration(migrations.Migration):
 
+    """Apply migration operations for 0002_seed_roles_permissions.py.
+
+    Executes RunPython against PostgreSQL.
+    """
     dependencies = [
         ('kura', '0001_initial'),
     ]

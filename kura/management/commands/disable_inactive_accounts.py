@@ -1,9 +1,9 @@
-"""
-Disables user accounts that have not signed in for --days (default 90).
+"""Management command to disable dormant user accounts past an inactivity threshold.
 
-Accounts that have never signed in are disabled once created_at is older than
-the cutoff. Admin accounts follow the same rule so no privileged account stays
-dormant; the summary reports how many Admin accounts were affected (ACL-08).
+Deactivates active kura.User rows whose last_login (or created_at when never
+signed in) is older than --days, revokes their open UserSession rows, and
+emits account.deactivated.inactive to kura.security. Admin accounts follow the
+same rule without exemption.
 """
 
 import logging
@@ -18,9 +18,20 @@ from kura.models import User, UserRole, UserSession
 
 
 class Command(BaseCommand):
+    """Deactivate dormant user accounts and revoke their active sessions.
+
+    Queries kura.User, kura.UserRole, and kura.UserSession in PostgreSQL and
+    writes aggregate counts to stdout without printing email addresses.
+    """
+
     help = "Disables active user accounts with no sign-in for --days (default 90)."
 
     def add_arguments(self, parser):
+        """Register --days and --dry-run CLI arguments.
+
+        Args:
+            parser: Django CommandParser instance.
+        """
         parser.add_argument(
             "--days",
             type=int,
@@ -34,6 +45,15 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args, **options):
+        """Find inactive accounts, deactivate them atomically, and log each event.
+
+        Args:
+            *args: Unused positional CLI arguments.
+            **options: Parsed CLI options containing days and dry_run.
+
+        Raises:
+            CommandError: If --days is less than 1.
+        """
         days = options["days"]
         if days < 1:
             raise CommandError("--days must be at least 1.")

@@ -1,15 +1,4 @@
--- Kura LMS - PostgreSQL Least-Privilege Roles & REVOKE Rules (init-roles.sql)
--- Security:
--- 1. Explicit REVOKE rules: Revokes CREATE on public schema from PUBLIC.
--- 2. Scoped Role Accounts:
--- - kura_app: holds the runtime application permissions (SELECT, INSERT, UPDATE, DELETE on tables; USAGE, SELECT, UPDATE on sequences; NO DDL / DROP / ALTER).
--- It is NOLOGIN: nobody logs in as kura_app.
--- Vault creates short-lived "kura_dyn_..." users that are members of it (docker/postgres/vault-roles.sql).
--- - kura_migrator: schema migration role (used for DDL / migrations only).
--- - kura_readonly: audit, reporting, and replica read-only role.
--- 3. Enables pgAudit extension for tamper-resistant database audit trails.
-
--- 1. Enable pgAudit extension
+-- Enable the pgAudit extension so PostgreSQL emits structured write, DDL, and role audit trails.
 CREATE EXTENSION IF NOT EXISTS pgaudit;
 
 -- 2. Revoke default public creation privileges on public schema

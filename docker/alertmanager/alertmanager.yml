@@ -1,7 +1,4 @@
-# Prometheus Alertmanager Configuration (alertmanager.yml)
-# Send operational alerts to Telegram. Application email uses the separate mail relay.
-# The bot token and chat ID are read from Docker secret files.
-
+# Global Alertmanager defaults for operational Telegram notifications (secrets loaded from /run/secrets/).
 global:
   # How long to wait before treating an alert with no end time as resolved.
   resolve_timeout: 5m

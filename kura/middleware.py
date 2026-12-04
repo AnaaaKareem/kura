@@ -1,9 +1,9 @@
-"""Middleware that wraps every request with Kura's security checks.
+"""Security middleware pipeline for Kura HTTP requests.
 
-The order in settings.MIDDLEWARE matters. Outage handling runs first, then the
-login gate, then the database row-level security context, then session validation,
-onboarding rules (forced password change and MFA setup) and rate limits. Each class
-says what it blocks and what it does when its own dependency fails.
+Wraps every Django request with outage handling, PostgreSQL Row-Level Security
+context binding, session revocation and expiry checks, mandatory onboarding
+redirects (password rotation and MFA enrollment), no-store cache headers, and
+database-backed rate limiting.
 """
 import hmac
 import logging
@@ -21,23 +21,45 @@ from django.utils import timezone
 from .models import UserSession, get_security_policy
 from .views import HONEYPOT_PATHS, get_client_ip, hash_session_token, log_security_event
 
+# Leading-slash honeypot paths exempt from onboarding redirects so SecurityEnforcementMiddleware lets honeypot_view run.
 _HONEYPOT_URL_PATHS = frozenset("/" + p.lstrip("/") for p in HONEYPOT_PATHS)
 
+# Resolve the configured AUTH_USER_MODEL (kura.User).
 User = get_user_model()
 
 
 class DependencyOutageMiddleware:
     """Return HTTP 503 when PostgreSQL or Vault cannot serve a request.
 
-    Who can use it: Middleware stack for all incoming HTTP requests.
-    Security: Prevents database or Vault connection outages from surfacing as
-    unhandled 500 errors and emits server.dependency_unavailable without leaking details.
+    Intercepts OperationalError and InterfaceError raised during request
+    processing or view execution, logs server.dependency_unavailable to
+    kura.security, and renders templates/503.html with a Retry-After header.
+
+    Who can use it:
+        Django middleware stack for all incoming HTTP requests.
+    Security:
+        Prevents database or Vault outages from surfacing as unhandled HTTP 500
+        responses or leaking stack details.
     """
 
     def __init__(self, get_response):
+        """Store the next middleware or view callable in the Django chain.
+
+        Args:
+            get_response: Next request handler callable.
+        """
         self.get_response = get_response
 
     def _unavailable_response(self, request, error):
+        """Log the dependency outage and render the static 503.html page.
+
+        Args:
+            request: Current Django HttpRequest.
+            error: OperationalError or InterfaceError instance.
+
+        Returns:
+            HttpResponse with status 503 and Retry-After set to 30 seconds.
+        """
         log_security_event(
             request,
             "server.dependency_unavailable",
@@ -46,35 +68,76 @@ class DependencyOutageMiddleware:
             include_actor=False,
         )
         html_body = loader.get_template("503.html").render({})
-        # Template 503.html is static with an empty context; HttpResponse avoids extra DB/context processors during outages.
+        # Render 503.html with an empty context so outage responses never run DB-backed context processors.
         response = HttpResponse(html_body, status=503)  # nosemgrep: python.django.security.audit.xss.direct-use-of-httpresponse.direct-use-of-httpresponse
         response["Retry-After"] = "30"
         return response
 
     def __call__(self, request):
+        """Invoke downstream middleware and convert connection errors into HTTP 503.
+
+        Args:
+            request: Current Django HttpRequest.
+
+        Returns:
+            Downstream HttpResponse, or HTTP 503 on database/Vault outage.
+        """
         try:
             return self.get_response(request)
         except (OperationalError, InterfaceError) as error:
             return self._unavailable_response(request, error)
 
     def process_exception(self, request, exception):
-        # Catch dependency errors raised inside views before Django renders handler500.
+        """Convert view-level OperationalError or InterfaceError into HTTP 503.
+
+        Args:
+            request: Current Django HttpRequest.
+            exception: Exception raised inside a view.
+
+        Returns:
+            HTTP 503 response for outage errors, or None to let Django handle other exceptions.
+        """
+        # Intercept outage exceptions raised in views before Django invokes handler500.
         if isinstance(exception, (OperationalError, InterfaceError)):
             return self._unavailable_response(request, exception)
         return None
 
 
 class SessionValidationMiddleware:
-    """
-    Checks active sessions on each request. Ends the session if the account
-    has been locked, deactivated, or revoked by an administrator.
+    """Validate active sessions against kura.User and kura.UserSession on every request.
+
+    Logs out and redirects to kura:login whenever the account is deactivated,
+    administratively locked, missing a tracked UserSession row, revoked,
+    expired, or mismatched on session_token_hash. Refreshes the sliding idle
+    timeout from SecurityPolicy and attaches a Permissions-Policy header.
+
+    Who can use it:
+        Django middleware stack after AuthenticationMiddleware and
+        RowLevelSecurityMiddleware.
+    Security:
+        Session revocation, absolute and sliding session expiry, constant-time
+        session token comparison, and browser Permissions-Policy hardening.
     """
 
     def __init__(self, get_response):
+        """Store the next middleware or view callable in the Django chain.
+
+        Args:
+            get_response: Next request handler callable.
+        """
         self.get_response = get_response
 
     def __call__(self, request):
-        # Look up the account even if Django already treated a deactivated user as anonymous.
+        """Check account and UserSession validity before invoking the next handler.
+
+        Args:
+            request: Current Django HttpRequest.
+
+        Returns:
+            Redirect to kura:login when the session is invalid, otherwise the
+            downstream HttpResponse with Permissions-Policy set.
+        """
+        # Recover the user record even when Django treated a deactivated session as anonymous.
         account_user = None
         if request.user.is_authenticated:
             account_user = request.user
@@ -89,7 +152,7 @@ class SessionValidationMiddleware:
                 ):
                     account_user = possible_user
 
-        # Log out deactivated accounts immediately.
+        # Terminate sessions for deactivated accounts and redirect to kura:login.
         if account_user and not account_user.is_active:
             if not request.user.is_authenticated:
                 request.user = account_user
@@ -98,7 +161,7 @@ class SessionValidationMiddleware:
             messages.error(request, "This account has been deactivated. Contact the administrator.")
             return redirect("kura:login")
 
-        # Log out locked accounts and display the unlock timestamp.
+        # Terminate sessions for administratively locked accounts and redirect to kura:login.
         if account_user and account_user.locked_until and account_user.locked_until > timezone.now():
             lock_time = timezone.localtime(account_user.locked_until).strftime("%d %b, %H:%M")
             if not request.user.is_authenticated:
@@ -108,7 +171,7 @@ class SessionValidationMiddleware:
             messages.error(request, f"This account is currently locked until {lock_time}.")
             return redirect("kura:login")
 
-        # Check whether the tracked session record exists, is active, and is unexpired.
+        # Verify that authenticated requests have an active, unrevoked, unexpired UserSession row.
         if request.user.is_authenticated:
             session_id = request.session.get("user_session_id")
             if not session_id:
@@ -135,14 +198,14 @@ class SessionValidationMiddleware:
                 else:
                     reason = None
 
-                # End revoked or expired sessions and ask the user to log in again.
+                # End revoked, expired, or token-mismatched sessions and redirect to kura:login.
                 if reason:
                     log_security_event(request, "session.invalid", {"reason": reason}, level=logging.WARNING)
                     logout(request)
                     messages.error(request, "Your session was ended. Please sign in again.")
                     return redirect("kura:login")
 
-                # Refresh sliding idle timeout from the active SecurityPolicy row (O6).
+                # Refresh the Django session sliding idle expiry from the live SecurityPolicy row.
                 idle_seconds = get_security_policy()["session_idle_minutes"] * 60
                 request.session.set_expiry(idle_seconds)
             except (ValueError, TypeError):
@@ -152,6 +215,7 @@ class SessionValidationMiddleware:
                 return redirect("kura:login")
 
         response = self.get_response(request)
+        # Disable unneeded browser hardware APIs on every response.
         response.setdefault(
             "Permissions-Policy",
             "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
@@ -160,8 +224,21 @@ class SessionValidationMiddleware:
 
 
 def add_no_store_headers(response):
-    """Mark an authenticated response as sensitive so browsers and proxies do not cache it.
-    Used for every response path in SecurityEnforcementMiddleware, including redirects.
+    """Set Cache-Control and Pragma no-store headers on an authenticated response.
+
+    Prevents browsers and shared proxies from caching authenticated pages or
+    onboarding redirects.
+
+    Who can use it:
+        Called by SecurityEnforcementMiddleware on every authenticated response.
+    Security:
+        Prevents sensitive authenticated HTML from persisting in browser caches.
+
+    Args:
+        response: Django HttpResponse to modify in place.
+
+    Returns:
+        The modified HttpResponse.
     """
     response["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
     response["Pragma"] = "no-cache"
@@ -169,23 +246,44 @@ def add_no_store_headers(response):
 
 
 class SecurityEnforcementMiddleware:
-    """
-    Enforces mandatory security onboarding for logged-in users:
-    forces password rotation on first login, and requires MFA setup
-    before granting access to any platform features.
+    """Enforce mandatory first-login password rotation and MFA enrollment.
+
+    Redirects authenticated users to kura:password_change when
+    must_change_password is True, or to kura:mfa_setup when mfa_enabled is
+    False, and applies no-store cache headers to all authenticated responses.
+
+    Who can use it:
+        Django middleware stack after SessionValidationMiddleware.
+    Security:
+        Mandatory password change, mandatory MFA enrollment, and no-store
+        cache headers on authenticated responses.
     """
 
     def __init__(self, get_response):
+        """Store the next middleware or view callable in the Django chain.
+
+        Args:
+            get_response: Next request handler callable.
+        """
         self.get_response = get_response
 
     def __call__(self, request):
-        # Anonymous users do not need onboarding redirects.
+        """Enforce onboarding redirects and no-store headers for authenticated users.
+
+        Args:
+            request: Current Django HttpRequest.
+
+        Returns:
+            Redirect to kura:password_change or kura:mfa_setup when required,
+            otherwise the downstream HttpResponse with no-store headers.
+        """
+        # Skip onboarding checks for anonymous visitors.
         if not request.user.is_authenticated:
             return self.get_response(request)
 
         path = request.path_info
 
-        # Allow static files, media uploads, the public verification key, and logout without redirection.
+        # Allow static assets, media paths, the public receipt key, honeypots, and logout through without onboarding redirects.
         if settings.STATIC_URL and path.startswith(settings.STATIC_URL):
             return add_no_store_headers(self.get_response(request))
         if settings.MEDIA_URL and settings.MEDIA_URL != "/" and path.startswith(settings.MEDIA_URL):
@@ -197,15 +295,14 @@ class SecurityEnforcementMiddleware:
         if path == reverse("kura:logout"):
             return add_no_store_headers(self.get_response(request))
 
-        # Force password change on first login.
-        # The redirect and the allowed page both carry no-store, so a sensitive onboarding page is never cached.
+        # Redirect users with must_change_password set to kura:password_change.
         password_change_url = reverse("kura:password_change")
         if request.user.must_change_password:
             if path != password_change_url:
                 return add_no_store_headers(redirect("kura:password_change"))
             return add_no_store_headers(self.get_response(request))
 
-        # Force mandatory MFA enrollment before accessing other pages.
+        # Redirect users without MFA enrolled to kura:mfa_setup.
         mfa_setup_url = reverse("kura:mfa_setup")
         mfa_complete_url = reverse("kura:mfa_setup_complete")
         if not request.user.mfa_enabled:
@@ -214,26 +311,34 @@ class SecurityEnforcementMiddleware:
 
         response = self.get_response(request)
 
-        # Prevent browser caching of sensitive authenticated content.
+        # Mark all authenticated responses non-cacheable.
         return add_no_store_headers(response)
 
 
 class RateLimitMiddleware:
-    """
-    Applies sliding-window rate limits on file uploads (20/min)
-    and text searches (60/min) to protect server capacity against bursts.
+    """Enforce PostgreSQL-backed burst rate limits on uploads, searches, and MFA resets.
+
+    Resolves the incoming URL name and checks per-user and per-IP counters in
+    the shared ratelimit DatabaseCache (kura_ratelimit_cache). Returns HTTP 429
+    with Retry-After when a limit is exceeded, or HTTP 503 if the cache store
+    is unreachable.
+
+    Who can use it:
+        Django middleware stack after SecurityEnforcementMiddleware.
+    Security:
+        Shared per-user and per-IP rate limiting (20/min uploads, 60/min
+        searches, 5/hour MFA resets) with fail-closed HTTP 503 on store outage.
     """
 
+    # POST upload URL names capped at 20 requests per 60 seconds.
     UPLOAD_URL_NAMES = {
         "assessment_attempt_file_upload",
         "assessment_file_upload",
-        # Course material files.
         "course_file_upload",
     }
-    # MFA resets are rare and sensitive, so they get a much tighter budget: 5 per hour.
+    # POST MFA-reset URL names capped at 5 requests per 3600 seconds.
     MFA_RESET_URL_NAMES = {"mfa_reset", "admin_user_mfa_reset"}
-    # List pages with a free-text "q" filter.
-    # Enrollment search has its own limit in views.py.
+    # GET list views with a free-text q query parameter capped at 60 requests per 60 seconds.
     SEARCH_URL_NAMES = {
         "admin_sessions",
         "admin_users",
@@ -244,14 +349,28 @@ class RateLimitMiddleware:
     }
 
     def __init__(self, get_response):
+        """Store the next middleware or view callable in the Django chain.
+
+        Args:
+            get_response: Next request handler callable.
+        """
         self.get_response = get_response
 
     def __call__(self, request):
-        # Match resolved URL names so substring URLs are not miscounted (P7).
+        """Check and increment shared rate-limit counters for matched endpoints.
+
+        Args:
+            request: Current Django HttpRequest.
+
+        Returns:
+            HTTP 429 when over budget, HTTP 503 if the cache database fails,
+            or the downstream HttpResponse.
+        """
+        # Resolve the Django URL name so path substrings cannot bypass or misclassify buckets.
         limit = None
         bucket = None
         window = 60
-        # Uploads are POST. Searches are GET and only count when a search term is sent, so plain page loads and pagination stay free.
+        # Count GET search requests only when a non-empty q query parameter is supplied.
         has_search_term = request.method == "GET" and request.GET.get("q", "").strip() != ""
         if request.method == "POST" or has_search_term:
             try:
@@ -279,7 +398,7 @@ class RateLimitMiddleware:
             if request.user.is_authenticated:
                 cache_keys.insert(0, f"rate_limit_{bucket}_{request.user.id}")
 
-            # Use the shared DatabaseCache so all Gunicorn workers enforce both per-user and per-IP counters (AUTH-08, P7).
+            # Check and increment both per-user and per-IP counters in PostgreSQL kura_ratelimit_cache.
             ratelimit_cache = caches["ratelimit"]
             try:
                 if any(ratelimit_cache.get(key, 0) >= limit for key in cache_keys):
@@ -290,7 +409,7 @@ class RateLimitMiddleware:
                 for key in cache_keys:
                     ratelimit_cache.set(key, ratelimit_cache.get(key, 0) + 1, timeout=window)
             except DatabaseError as error:
-                # Fail closed with 503 if the rate-limit backing store is unreachable.
+                # Fail closed with HTTP 503 if the PostgreSQL rate-limit cache is unreachable.
                 log_security_event(
                     request,
                     "server.dependency_unavailable",
@@ -304,26 +423,48 @@ class RateLimitMiddleware:
 
 
 class RowLevelSecurityMiddleware:
-    """
-    Set the active user ID on the PostgreSQL connection so Row-Level Security
-    limits every query to records the user may view.
+    """Bind and reset kura.current_user_id on the PostgreSQL connection per request.
+
+    Sets the PostgreSQL session variable kura.current_user_id before views run
+    so database Row-Level Security policies scope queries to the authenticated
+    user, and resets the variable after the response is built.
+
+    Who can use it:
+        Django middleware stack immediately after LoginRequiredMiddleware.
+    Security:
+        Database Row-Level Security context binding; fails closed with HTTP 503
+        if setting the context fails, and closes the connection if resetting
+        fails to prevent cross-request leakage.
     """
 
     def __init__(self, get_response):
+        """Store the next middleware or view callable in the Django chain.
+
+        Args:
+            get_response: Next request handler callable.
+        """
         self.get_response = get_response
 
     def __call__(self, request):
-        # Pass the current user ID to PostgreSQL for session-level RLS policies.
+        """Set kura.current_user_id before the view and reset it after.
+
+        Args:
+            request: Current Django HttpRequest.
+
+        Returns:
+            HTTP 503 if PostgreSQL RLS context setup fails, otherwise the
+            downstream HttpResponse.
+        """
+        # Bind kura.current_user_id on the active PostgreSQL connection for authenticated users.
         if request.user.is_authenticated:
             from django.db import connection
 
             try:
                 with connection.cursor() as cursor:
-                    # Use set_config(..., false) for session-wide SET with psycopg 3 bound parameters.
+                    # Use set_config with a bound parameter to set the session-wide RLS variable safely.
                     cursor.execute("SELECT set_config('kura.current_user_id', %s, false);", [str(request.user.id)])
             except Exception as error:
-                # Migration 0022 makes a missing kura.current_user_id return no rows;
-                # stop the request here as well so no view runs without RLS context.
+                # Fail closed so no view executes without an active PostgreSQL RLS user context.
                 log_security_event(
                     request,
                     "rls.context_failed",
@@ -334,7 +475,7 @@ class RowLevelSecurityMiddleware:
 
         response = self.get_response(request)
 
-        # Reset session context after response to prevent connection pool leakage.
+        # Clear kura.current_user_id after the view finishes so pooled connections never leak user identity.
         if request.user.is_authenticated:
             from django.db import connection
 
@@ -342,7 +483,7 @@ class RowLevelSecurityMiddleware:
                 with connection.cursor() as cursor:
                     cursor.execute("RESET kura.current_user_id;")
             except Exception as error:
-                # Log reset failure and close connection so stale context cannot leak.
+                # Close the database connection if RESET fails so stale RLS state is discarded.
                 log_security_event(
                     request,
                     "rls.reset_failed",

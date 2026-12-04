@@ -1,3 +1,7 @@
+"""Django migration 0013: grade rls scoped writes.
+
+Applies PostgreSQL migration operations (RunSQL) for the kura app.
+"""
 from django.db import migrations
 
 
@@ -98,6 +102,10 @@ CREATE POLICY grade_isolation_policy ON grades
 
 
 class Migration(migrations.Migration):
+    """Apply migration operations for 0013_grade_rls_scoped_writes.py.
+
+    Executes RunSQL against PostgreSQL.
+    """
     dependencies = [
         ("kura", "0012_section_visibility"),
     ]

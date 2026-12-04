@@ -1,3 +1,7 @@
+"""Django migration 0004: row level security.
+
+Applies PostgreSQL migration operations (RunSQL) for the kura app.
+"""
 from django.db import migrations
 
 
@@ -60,6 +64,10 @@ ALTER TABLE grades DISABLE ROW LEVEL SECURITY;
 
 class Migration(migrations.Migration):
 
+    """Apply migration operations for 0004_row_level_security.py.
+
+    Executes RunSQL against PostgreSQL.
+    """
     dependencies = [
         ('kura', '0003_attempt_files_lock_trigger'),
     ]

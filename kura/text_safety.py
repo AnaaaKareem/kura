@@ -1,11 +1,16 @@
-"""Unicode normalization, bidi/control character rejection, and filename safety (G08)."""
+"""Unicode normalization, control-character rejection, and mixed-script detection.
+
+Used by form mixins in kura.forms and UserManager in kura.models to reject
+bidirectional override characters, invisible formatting characters, and
+non-ASCII homoglyph emails before data reaches PostgreSQL.
+"""
 
 import re
 import unicodedata
 
 from django.core.exceptions import ValidationError
 
-# Explicit bidirectional overrides/isolates, zero-width space/joiners, BOM, and soft hyphen.
+# Code points for bidirectional overrides/isolates, zero-width joiners, BOM, and soft hyphen.
 BIDI_AND_INVISIBLE = frozenset(
     {
         "\u00ad",
@@ -27,15 +32,32 @@ BIDI_AND_INVISIBLE = frozenset(
     }
 )
 
+# Delimiter pattern splitting free text into tokens for mixed-script inspection.
 _TOKEN_SPLIT_RE = re.compile(r"[\s\-_.,;:/@]+")
 
 
 def normalize_text(value, *, multiline=False):
     """Apply NFKC normalization and reject invisible bidi or control characters.
 
-    Who can use it: Form field cleaning via SafeTextMixin across all text entry forms.
-    Security: Rejects U+202E right-to-left overrides, zero-width characters, and Cc/Cf
-    controls instead of stripping them silently so deceptive input fails validation.
+    Validates text fields for SafeTextMixin in kura.forms before saving to
+    PostgreSQL. Raises ValidationError instead of silently stripping disallowed
+    code points.
+
+    Who can use it:
+        SafeTextMixin and form cleaning helpers in kura.forms.
+    Security:
+        Input validation blocking U+202E right-to-left overrides, zero-width
+        characters, and Unicode Cc/Cf control characters.
+
+    Args:
+        value: Input string or None.
+        multiline: When True, allows newline, carriage return, and tab.
+
+    Returns:
+        NFKC-normalized string.
+
+    Raises:
+        ValidationError: If any disallowed control or invisible character is present.
     """
     if value is None:
         return ""
@@ -51,11 +73,26 @@ def normalize_text(value, *, multiline=False):
 
 
 def normalize_email(value):
-    """Normalize an email address with NFKC and require institutional ASCII characters.
+    """Normalize an email address with NFKC and require ASCII characters only.
 
-    Who can use it: Login, password-reset, and account creation forms plus UserManager.
-    Security: Collapses full-width compatibility forms (for example full-width ASCII) and
-    rejects homoglyph non-ASCII local/domain parts before account lookup or creation.
+    Collapses compatibility forms, strips surrounding whitespace, lowercases
+    the address, and rejects control characters or non-ASCII homoglyphs.
+
+    Who can use it:
+        Authentication, password-reset, and account creation forms in
+        kura.forms, plus UserManager in kura.models.
+    Security:
+        Input validation preventing homoglyph and bidi spoofing on email
+        identifiers before database lookup or account creation.
+
+    Args:
+        value: Raw email string or None.
+
+    Returns:
+        Normalized lowercase ASCII email string, or "" if blank.
+
+    Raises:
+        ValidationError: If disallowed Unicode controls or non-ASCII characters appear.
     """
     if value is None:
         return ""
@@ -73,11 +110,22 @@ def normalize_email(value):
 
 
 def has_mixed_scripts(value):
-    """Return True when a single word token mixes Latin with Cyrillic or Greek letters.
+    """Return True when any word token mixes Latin with Cyrillic or Greek letters.
 
-    Who can use it: SafeTextMixin security telemetry for suspicious spoofing patterns.
-    Security: Flags potential confusable names without rejecting legitimate multilingual
-    inputs; callers log input.mixed_script at INFO level for visibility.
+    Inspects letter tokens split by _TOKEN_SPLIT_RE using Unicode character
+    names so callers can log potential confusable spoofing attempts.
+
+    Who can use it:
+        SafeTextMixin telemetry in kura.forms.
+    Security:
+        Audit telemetry flagging mixed-script confusable tokens without
+        blocking legitimate multilingual input.
+
+    Args:
+        value: Text string to inspect.
+
+    Returns:
+        True if any token combines Latin with Cyrillic or Greek letters, else False.
     """
     if not value or not isinstance(value, str):
         return False

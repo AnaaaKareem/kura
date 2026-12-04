@@ -1,4 +1,9 @@
-"""Verify cryptographic signatures on submitted attempts and finalized/released grades."""
+"""Management command to verify cryptographic signatures on submissions and grades.
+
+Runs under service_rls_context(), recomputes submission SHA-256 hashes and
+verifies Vault Transit ECDSA (or dev Ed25519) signatures on AssessmentAttempt
+and Grade records, emitting integrity.signature_failed on any mismatch.
+"""
 
 import datetime
 import logging
@@ -18,16 +23,32 @@ class Command(BaseCommand):
     help = "Verify cryptographic signatures on submitted attempts and finalized/released grades."
 
     def add_arguments(self, parser):
+        """Register the optional --since ISO date filter argument.
+
+        Args:
+            parser: Django CommandParser instance.
+        """
         parser.add_argument(
             "--since",
             help="Optional ISO date (YYYY-MM-DD); check records stamped on or after this date.",
         )
 
     def handle(self, *args, **options):
-        """Verify stored submission receipts and grade decision signatures inside service RLS context.
+        """Verify stored submission receipts and grade signatures under service_rls_context().
 
-        Who can use it: Host operators, nightly cron, and automated test suites.
-        Security: Emits integrity.signature_failed on mismatch or missing signature and exits non-zero.
+        Who can use it:
+            Host operators, nightly cron, and automated test suites.
+        Security:
+            Signature verification; emits integrity.signature_failed to
+            kura.security on mismatch or missing signature and raises
+            CommandError.
+
+        Args:
+            *args: Unused positional CLI arguments.
+            **options: Parsed CLI options containing optional since date string.
+
+        Raises:
+            CommandError: If --since is invalid or any signature check fails.
         """
         since_date = None
         if options.get("since"):

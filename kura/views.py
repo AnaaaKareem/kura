@@ -1,13 +1,12 @@
-"""Request handlers and the security helpers they share.
+"""HTTP view handlers and shared security helpers for Kura.
 
-The file starts with shared helpers (breach check, file encryption, upload
-scanning, error and honeypot views, one-time codes and sessions). The views follow
-by feature: sign-in and MFA, dashboard, password change and reset, admin, registrar,
-courses, attendance, assessments, and grades.
-
-Every view is protected by the login gate in settings (views are private unless
-marked with @login_not_required). Each handler then checks the caller's role and
-the exact record it touches before it reads or changes anything.
+Provides breach-password checks (HaveIBeenPwned), Vault Transit file and TOTP
+encryption, ClamAV INSTREAM upload scanning, custom error and honeypot views,
+session and MFA management, and role-scoped CRUD views for administration,
+registrar enrollments, courses, attendance, assessments, and signed grades.
+LoginRequiredMiddleware gates every route unless decorated with
+@login_not_required, and each handler enforces object-level permissions and
+security audit logging via kura.logging_utils.
 """
 
 import csv
@@ -217,6 +216,7 @@ def encrypt_mfa_secret(secret_plaintext):
         return None
     if not getattr(settings, "VAULT_ENABLED", False):
         return secret_plaintext
+    # Send the plaintext TOTP seed to Vault Transit so it is stored as ciphertext in User.mfa_secret.
     try:
         client = get_vault_client()
         response = client.secrets.transit.encrypt_data(
@@ -236,9 +236,11 @@ def decrypt_mfa_secret(ciphertext):
         return None
     if not getattr(settings, "VAULT_ENABLED", False):
         return ciphertext
+    # Reject plaintext or malformed seeds when Vault is enabled so unencrypted secrets are never used.
     if not ciphertext.startswith("vault:"):
         log_security_event(None, "vault.error", {"operation": "decrypt_mfa_secret_invalid_ciphertext"}, level=logging.ERROR)
         raise ValidationError("MFA secret is not encrypted.")
+    # Decrypt the TOTP seed in memory via Vault Transit; the plaintext is never persisted.
     try:
         client = get_vault_client()
         response = client.secrets.transit.decrypt_data(
@@ -283,6 +285,7 @@ def decrypt_file_content(file_content):
             return bytes(file_content.content)
         log_security_event(None, "file.decrypt_failed", {"file_id": file_content.file_id, "reason": "vault_disabled"}, level=logging.ERROR)
         raise ValidationError("Encrypted files cannot be read while Vault is disabled.")
+    # Fail closed on legacy plaintext rows unless ALLOW_LEGACY_UNENCRYPTED_FILE_READS is explicitly enabled.
     if version == 0:
         if getattr(settings, "ALLOW_LEGACY_UNENCRYPTED_FILE_READS", False):
             return bytes(file_content.content)
@@ -292,11 +295,13 @@ def decrypt_file_content(file_content):
         log_security_event(None, "file.decrypt_failed", {"file_id": file_content.file_id, "reason": "unsupported_version"}, level=logging.ERROR)
         raise ValidationError("File decryption failed.")
 
+    # Verify envelope format (Vault ciphertext prefix and 96-bit GCM nonce) before calling Vault Transit.
     wrapped_key = file_content.wrapped_key or ""
     nonce = bytes(file_content.nonce)
     if not wrapped_key.startswith("vault:") or len(nonce) != 12:
         log_security_event(None, "file.decrypt_failed", {"file_id": file_content.file_id, "reason": "invalid_envelope"}, level=logging.ERROR)
         raise ValidationError("File decryption failed.")
+    # Unwrap the per-file AES-256 data key in memory via Vault Transit.
     try:
         client = get_vault_client()
         response = client.secrets.transit.decrypt_data(
@@ -306,6 +311,7 @@ def decrypt_file_content(file_content):
     except Exception as error:
         log_security_event(None, "file.decrypt_failed", {"file_id": file_content.file_id, "reason": "vault_unwrap_failed"}, level=logging.ERROR)
         raise ValidationError("File decryption failed.") from error
+    # Authenticate and decrypt the bytea payload using stored_file_id as associated data (AAD).
     try:
         return AESGCM(data_key).decrypt(nonce, bytes(file_content.content), str(file_content.file_id).encode("utf-8"))
     except (InvalidTag, ValueError, TypeError) as error:

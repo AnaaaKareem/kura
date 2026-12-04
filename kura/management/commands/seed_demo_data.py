@@ -1,3 +1,9 @@
+"""Management command to seed local demo accounts, roles, and a sample course.
+
+Refuses to run unless settings.DEBUG is True. Creates six role accounts, a
+Computer Science department, course CS301, enrollments, a class schedule, a
+coursework assessment, and a honeytoken account inside a single transaction.
+"""
 import secrets
 from decimal import Decimal
 
@@ -32,11 +38,25 @@ from kura.permissions import service_rls_context
 
 
 class Command(BaseCommand):
+    """Seed local development demo users, department, course, and honeytoken.
+
+    Runs inside service_rls_context() and transaction.atomic() only when
+    settings.DEBUG is True.
+    """
+
     help = "Seeds demo accounts and a sample course for testing all six Kura user roles."
 
     def handle(self, *args, **options):
-        """Create or update local demo accounts, roles, and sample course content."""
-        # Prevent demo accounts and credentials from being created in production.
+        """Verify DEBUG mode and run _seed() inside service_rls_context().
+
+        Args:
+            *args: Unused positional CLI arguments.
+            **options: Parsed CLI options.
+
+        Raises:
+            CommandError: If settings.DEBUG is False.
+        """
+        # Block demo account creation in production environments.
         if not settings.DEBUG:
             raise CommandError("This command can only run when DEBUG=True.")
 
@@ -45,6 +65,7 @@ class Command(BaseCommand):
                 self._seed()
 
     def _seed(self):
+        """Create or update demo roles, users, profiles, CS301 course, and honeytoken."""
 
         password = "KuraPass2026!"
 
@@ -65,7 +86,17 @@ class Command(BaseCommand):
 
         # Create demo users without changing existing passwords or MFA settings.
         def setup_user(email, first_name, last_name, role_name):
-            """Get or create a demo account and assign the requested system role."""
+            """Get or create a demo account and assign the requested system role.
+
+            Args:
+                email: Institutional email address for the demo user.
+                first_name: First name string.
+                last_name: Last name string.
+                role_name: System role name in Role.
+
+            Returns:
+                The created or existing kura.User instance.
+            """
             user, created = User.objects.get_or_create(
                 email=email,
                 defaults={

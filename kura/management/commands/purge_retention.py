@@ -1,3 +1,9 @@
+"""Management command to purge expired sessions, axes records, and sent emails.
+
+Runs under service_rls_context() to delete expired UserSession, AccessAttempt,
+AccessLog, and sent OutgoingEmail rows past their configured retention windows
+while preserving active django-axes lockouts.
+"""
 import logging
 
 from django.core.management.base import BaseCommand
@@ -9,9 +15,19 @@ from kura.permissions import service_rls_context
 
 
 class Command(BaseCommand):
+    """Purge expired session, login-attempt, and sent-email records in PostgreSQL.
+
+    Logs email.purged and retention.job_failed events to kura.security.
+    """
+
     help = "Purges expired sessions, old axes login logs, and old sent emails exceeding retention thresholds (Law 175/2018 & Law 151/2020)."
 
     def add_arguments(self, parser):
+        """Register --days, --email-days, and --dry-run CLI arguments.
+
+        Args:
+            parser: Django CommandParser instance.
+        """
         parser.add_argument(
             "--days",
             type=int,
@@ -31,7 +47,12 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args, **options):
-        """Delete expired sessions, old django-axes records, and old sent emails while preserving active lockouts."""
+        """Delete expired rows past retention cutoffs without clearing active lockouts.
+
+        Args:
+            *args: Unused positional CLI arguments.
+            **options: Parsed CLI options containing days, email_days, and dry_run.
+        """
         days = options["days"]
         email_days = options["email_days"]
         dry_run = options["dry_run"]

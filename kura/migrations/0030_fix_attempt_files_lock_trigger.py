@@ -1,3 +1,7 @@
+"""Django migration 0030: fix attempt files lock trigger.
+
+Applies PostgreSQL migration operations (RunSQL) for the kura app.
+"""
 from django.db import migrations
 
 
@@ -46,6 +50,10 @@ DROP FUNCTION IF EXISTS check_attempt_files_lock();
 
 class Migration(migrations.Migration):
 
+    """Apply migration operations for 0030_fix_attempt_files_lock_trigger.py.
+
+    Executes RunSQL against PostgreSQL.
+    """
     dependencies = [
         ('kura', '0029_strip_to_security_core'),
     ]

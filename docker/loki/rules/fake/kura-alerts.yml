@@ -1,8 +1,4 @@
-# Kura LMS - Loki SIEM Security Detection & Alerting Rules
-# LogQL alerting rules evaluated by Loki's Ruler against the `fake` tenant (Loki authentication is disabled, so all rules live in the `fake` folder).
-# Each rule is grouped with `sum` or `sum by (...)` only, never per-user labels, and alerts are sent to Alertmanager (alertmanager_url is set in docker/loki/loki.yml).
-# The events come from WP1's structured logging: the Django app (service "web") writes key=value (logfmt) lines with event="auth.login.failed" and friends, and every service's container name kura-<name> becomes the Loki service label in Alloy.
-
+# LogQL security alerting rules evaluated by Loki Ruler under the single-tenant fake directory and sent to Alertmanager.
 groups:
   - name: kura-security-alerts
     rules:

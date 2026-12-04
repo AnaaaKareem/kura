@@ -1,7 +1,4 @@
-# CrowdSec settings that override the image's /etc/crowdsec/config.yaml (CrowdSec merges any *.local file over the matching config file).
-
-# Serve Prometheus metrics on all interfaces of the container (port 6060), so Alloy can scrape them over the internal "observability" network.
-# No port is published to the host.
+# Expose full CrowdSec Prometheus metrics on container port 6060 for Alloy scraping over the observability network.
 prometheus:
   enabled: true
   level: full

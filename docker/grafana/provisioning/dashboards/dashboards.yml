@@ -1,6 +1,4 @@
-# Grafana Dashboards Provisioning (dashboards.yml)
-# Automatically loads JSON dashboard definitions into the Kura LMS folder.
-
+# Provision Grafana JSON dashboards from /etc/grafana/dashboards into the "Kura Security & Operations" folder.
 apiVersion: 1
 
 providers:

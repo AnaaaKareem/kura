@@ -22,14 +22,7 @@ DEBUG=True VAULT_ENABLED=False VAULT_DATABASE_CREDENTIALS=False CLAMAV_REQUIRED=
 DATABASE_HOST=127.0.0.1 DATABASE_PORT=55432 DATABASE_NAME=kura \
 DATABASE_USER=kura-admin DATABASE_PASSWORD=testpass DB_SSL_MODE= \
 SECRET_KEY=local-test-secret-key-not-for-production-min-50-chars-long \
-.venv/bin/python manage.py test \
-  kura \
-  kura.tests_security_leads_part1 \
-  kura.tests_security_leads_part2 \
-  kura.tests_security_routes \
-  kura.tests_security_gaps \
-  kura.tests_signatures \
-  --noinput
+.venv/bin/python manage.py test kura --noinput
 ```
 
 ### 3. Re-run a single test while iterating
@@ -39,7 +32,7 @@ DEBUG=True VAULT_ENABLED=False VAULT_DATABASE_CREDENTIALS=False CLAMAV_REQUIRED=
 DATABASE_HOST=127.0.0.1 DATABASE_PORT=55432 DATABASE_NAME=kura \
 DATABASE_USER=kura-admin DATABASE_PASSWORD=testpass DB_SSL_MODE= \
 SECRET_KEY=local-test-secret-key-not-for-production-min-50-chars-long \
-.venv/bin/python manage.py test kura.tests_security_gaps.TestClass.test_name --noinput
+.venv/bin/python manage.py test kura.tests.TestClass.test_name --noinput
 ```
 
 ### 4. Pre-commit static and deployment checks

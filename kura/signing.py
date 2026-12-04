@@ -1,9 +1,9 @@
 """Cryptographic signing and verification for submission receipts and grade decisions.
 
-Provides non-repudiation (G05) using Vault Transit ECDSA P-256 keys in production so the
-private signing key never leaves Vault, and an in-process Ed25519 key for local testing when
-VAULT_ENABLED is False. Development signatures carry a ``dev:`` prefix that production
-verification rejects unconditionally.
+Talks to HashiCorp Vault Transit (ECDSA P-256 key configured in
+VAULT_RECEIPTS_KEY) when VAULT_ENABLED is True so private signing keys remain
+inside Vault. Uses an in-process Ed25519 key prefixed with "dev:" only when
+VAULT_ENABLED is False for local development and tests.
 """
 
 import base64
@@ -24,22 +24,33 @@ from django.core.exceptions import ValidationError
 from kura.base import get_vault_client
 from kura.logging_utils import log_security_event
 
+# Thread lock and process-local Ed25519 private key used only when VAULT_ENABLED is False.
 _DEV_KEY_LOCK = threading.Lock()
 _DEV_PRIVATE_KEY = None
 
+# Thread lock and 1-hour cache for the PEM-encoded public verification key served at /.well-known/kura-receipts.pem.
 _PUBLIC_KEY_CACHE_LOCK = threading.Lock()
 _PUBLIC_KEY_CACHE = {"key": None, "pem": "", "expires_at": 0.0}
 _PUBLIC_KEY_TTL_SECONDS = 3600
 
+# Pattern extracting the integer key version N from "vault:vN:..." or "dev:vN:..." signatures.
 _VERSION_RE = re.compile(r"^(?:vault|dev):v(\d+):")
 
 
 def _get_dev_private_key():
-    """Return the process-wide Ed25519 development keypair used when Vault is disabled.
+    """Return the process-wide Ed25519 development keypair when Vault is disabled.
 
-    Who can use it: Internal helpers in kura.signing during local dev/test runs.
-    Security: Never invoked when VAULT_ENABLED is True; dev signatures carry a 'dev:'
-    prefix that verify_payload rejects whenever Vault is enabled.
+    Generates the key lazily under _DEV_KEY_LOCK for local development and test
+    runs.
+
+    Who can use it:
+        Internal helpers in kura.signing when VAULT_ENABLED is False.
+    Security:
+        Never used when VAULT_ENABLED is True; dev signatures carry a "dev:"
+        prefix that verify_payload rejects in production.
+
+    Returns:
+        An Ed25519PrivateKey instance.
     """
     global _DEV_PRIVATE_KEY
     with _DEV_KEY_LOCK:
@@ -49,7 +60,14 @@ def _get_dev_private_key():
 
 
 def _normalize_timestamp(value):
-    """Format a datetime consistently in UTC ISO-8601 form for deterministic signing."""
+    """Format a datetime or string as a UTC ISO-8601 string for deterministic signing.
+
+    Args:
+        value: datetime instance, ISO string, or None.
+
+    Returns:
+        Normalized UTC ISO-8601 string, or "" when value is None.
+    """
     if isinstance(value, str):
         return value
     if value is None:
@@ -60,29 +78,60 @@ def _normalize_timestamp(value):
 
 
 def _normalize_score(value):
-    """Format a score decimal to two decimal places for deterministic signing."""
+    """Format a numeric score to two decimal places for deterministic signing.
+
+    Args:
+        value: Decimal, int, float, numeric string, or None.
+
+    Returns:
+        Fixed two-decimal string, or "" when value is None.
+    """
     if value is None:
         return ""
     return f"{Decimal(str(value)):.2f}"
 
 
 def canonical_payload(kind, fields):
-    """Serialize a signed record payload into deterministic canonical UTF-8 JSON bytes.
+    """Serialize a signed record into deterministic canonical UTF-8 JSON bytes.
 
-    Who can use it: Submission and grading workflows and verification commands.
-    Security: Uses sorted keys and minimal JSON separators so identical field values
-    always hash and verify identically across database reloads and offline OpenSSL checks.
+    Wraps fields with schema version 1 and record kind, using sorted keys and
+    compact separators so identical inputs always produce identical bytes.
+
+    Who can use it:
+        build_submission_payload, build_grade_payload, and verification tools.
+    Security:
+        Canonical serialization prevents signature ambiguity across database
+        reloads and offline verification.
+
+    Args:
+        kind: Payload type label ("submission" or "grade").
+        fields: Dictionary of canonicalized record fields.
+
+    Returns:
+        UTF-8 encoded canonical JSON bytes.
     """
     document = {"v": 1, "kind": kind, **fields}
     return json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
 
 def build_submission_payload(attempt):
-    """Build the canonical payload signed when sealing an assessment attempt.
+    """Build the canonical payload bytes signed when an assessment attempt is sealed.
 
-    Who can use it: assessment_submit_view, finalize_attempts, attempt_detail_view, verify_signatures.
-    Security: Binds the attempt UUID, student UUID, assessment UUID, UTC submission timestamp,
-    and SHA-256 submission hash together so altering any field breaks verification.
+    Reads id, student_id, assessment_id, submitted_at, and submission_hash from
+    the AssessmentAttempt model.
+
+    Who can use it:
+        assessment_submit_view, finalize_attempts, attempt_detail_view, and
+        verify_signatures.
+    Security:
+        Cryptographic non-repudiation binding attempt identity, student,
+        assessment, UTC timestamp, and SHA-256 submission hash.
+
+    Args:
+        attempt: kura.AssessmentAttempt instance.
+
+    Returns:
+        Canonical UTF-8 JSON bytes for signing or verification.
     """
     return canonical_payload(
         "submission",
@@ -97,11 +146,27 @@ def build_submission_payload(attempt):
 
 
 def build_grade_payload(grade, *, status, actor_id, at, score=None):
-    """Build the canonical payload signed for grade finalization or release decisions.
+    """Build the canonical payload bytes signed for a grade finalization or release.
 
-    Who can use it: grade_finalize_view, grade_release_view, grade_change_request_review_view, verify_signatures.
-    Security: Binds grade identity, attempt identity, score, lifecycle status, authorizing actor,
-    and UTC timestamp so instructors cannot repudiate grade decisions and DB edits fail verification.
+    Reads id, attempt_id, and score from the Grade model and combines them with
+    the lifecycle status, authorizing actor UUID, and UTC timestamp.
+
+    Who can use it:
+        grade_finalize_view, grade_release_view,
+        grade_change_request_review_view, and verify_signatures.
+    Security:
+        Cryptographic non-repudiation binding grade decisions to the
+        authorizing actor, score, status, and timestamp.
+
+    Args:
+        grade: kura.Grade instance.
+        status: Grade lifecycle status string (for example "finalized" or "released").
+        actor_id: UUID of the instructor or department head authorizing the change.
+        at: Timestamp of the grade decision.
+        score: Optional override score; defaults to grade.score.
+
+    Returns:
+        Canonical UTF-8 JSON bytes for signing or verification.
     """
     effective_score = grade.score if score is None else score
     return canonical_payload(
@@ -118,19 +183,35 @@ def build_grade_payload(grade, *, status, actor_id, at, score=None):
 
 
 def sign_payload(payload):
-    """Sign canonical payload bytes using Vault Transit ECDSA or dev Ed25519 fallback.
+    """Sign canonical payload bytes with Vault Transit ECDSA or the dev Ed25519 key.
 
-    Who can use it: Submission and grade transition workflows inside transaction.atomic().
-    Security: Fails closed when VAULT_ENABLED is True by logging vault.error and raising
-    ValidationError so no un-signed receipt or grade approval can be sealed during an outage.
+    Calls Vault Transit sign_data at settings.VAULT_TRANSIT_MOUNT using
+    settings.VAULT_RECEIPTS_KEY when VAULT_ENABLED is True. Logs vault.error
+    and raises ValidationError on any Vault failure.
+
+    Who can use it:
+        Submission and grade transition workflows inside transaction.atomic().
+    Security:
+        Signature generation with fail-closed behavior in production so no
+        unsigned receipt or grade decision can be committed during an outage.
+
+    Args:
+        payload: Canonical bytes produced by canonical_payload().
+
+    Returns:
+        Signature string prefixed with "vault:vN:" or "dev:v1:".
+
+    Raises:
+        ValidationError: If Vault Transit signing fails or returns an invalid
+            signature format.
     """
     payload_bytes = bytes(payload)
-    # Without Vault (local dev and tests) sign with the throwaway Ed25519 key.
+    # Use the process-local Ed25519 key only when VAULT_ENABLED is False.
     if not getattr(settings, "VAULT_ENABLED", False):
         sig_bytes = _get_dev_private_key().sign(payload_bytes)
         return "dev:v1:" + base64.b64encode(sig_bytes).decode("ascii")
 
-    # Vault signs the SHA-256 digest of the payload, so the private key never reaches Django.
+    # Request a Vault Transit SHA-256 ECDSA signature so private key material never leaves Vault.
     try:
         client = get_vault_client()
         response = client.secrets.transit.sign_data(
@@ -140,7 +221,7 @@ def sign_payload(payload):
             mount_point=settings.VAULT_TRANSIT_MOUNT,
         )
         signature = response["data"]["signature"]
-        # Refuse anything that is not a Vault Transit signature before it is stored.
+        # Reject any response that does not match the expected Vault Transit signature prefix.
         if not isinstance(signature, str) or not signature.startswith("vault:v"):
             raise ValueError("Unexpected signature format returned by Vault Transit.")
         return signature
@@ -157,9 +238,21 @@ def sign_payload(payload):
 def verify_payload(payload, signature):
     """Verify a receipt or grade signature against canonical payload bytes.
 
-    Who can use it: attempt_detail_view, verify_signatures management command, test suite.
-    Security: Unconditionally rejects 'dev:' signatures when VAULT_ENABLED is True, and
-    returns False on malformed signatures or Vault verification failures (fail closed).
+    Calls Vault Transit verify_signed_data when VAULT_ENABLED is True, or
+    verifies against the process-local Ed25519 public key in dev mode.
+
+    Who can use it:
+        attempt_detail_view, verify_signatures management command, and tests.
+    Security:
+        Signature verification that unconditionally rejects "dev:" signatures
+        when VAULT_ENABLED is True and fails closed (returns False) on errors.
+
+    Args:
+        payload: Canonical UTF-8 JSON bytes.
+        signature: Stored signature string ("vault:vN:..." or "dev:v1:...").
+
+    Returns:
+        True if the signature is valid for payload, else False.
     """
     if not signature or not isinstance(signature, str):
         return False
@@ -167,7 +260,7 @@ def verify_payload(payload, signature):
     payload_bytes = bytes(payload)
     vault_enabled = bool(getattr(settings, "VAULT_ENABLED", False))
 
-    # A dev signature proves nothing in production, so it is rejected there.
+    # Reject development signatures whenever Vault is enabled in production.
     if signature.startswith("dev:"):
         if vault_enabled:
             return False
@@ -181,10 +274,11 @@ def verify_payload(payload, signature):
         except (ValueError, InvalidSignature):
             return False
 
-    # Any other format, or a Vault signature with Vault off, cannot be checked: treat as invalid.
+    # Fail closed for unknown signature prefixes or Vault signatures when Vault is disabled.
     if not signature.startswith("vault:v") or not vault_enabled:
         return False
 
+    # Verify the signature through Vault Transit.
     try:
         client = get_vault_client()
         response = client.secrets.transit.verify_signed_data(
@@ -206,10 +300,21 @@ def verify_payload(payload, signature):
 
 
 def parse_signature_version(signature):
-    """Extract the integer key version N from a 'vault:vN:...' or 'dev:vN:...' signature.
+    """Extract the integer key version N from a vault or dev signature prefix.
 
-    Who can use it: attempt_detail_view and verify_signatures reporting helpers.
-    Security: Parses only a bounded digit prefix via regex without decoding untrusted payloads.
+    Matches _VERSION_RE against the start of signature without decoding the
+    signature payload.
+
+    Who can use it:
+        attempt_detail_view and verify_signatures reporting helpers.
+    Security:
+        Bounded regex parsing of untrusted signature strings.
+
+    Args:
+        signature: Signature string or None.
+
+    Returns:
+        Integer key version N, or None if the prefix does not match.
     """
     if not signature or not isinstance(signature, str):
         return None
@@ -220,17 +325,28 @@ def parse_signature_version(signature):
 
 
 def public_key_pem():
-    """Return the current receipt verification public key in PEM format, cached for 1 hour.
+    """Return the PEM-encoded receipt verification public key, cached for 1 hour.
 
-    Who can use it: Public /.well-known/kura-receipts.pem endpoint for offline verification.
-    Security: Exposes only the public verification key from Vault Transit (never private
-    material); falls back to the in-process dev public key only when VAULT_ENABLED is False.
+    Reads the latest key version from Vault Transit when VAULT_ENABLED is True,
+    or exports the dev Ed25519 public key when Vault is disabled.
+
+    Who can use it:
+        Public /.well-known/kura-receipts.pem endpoint in kura.views.
+    Security:
+        Publishes only public verification key material and logs vault.error
+        while raising ValidationError if Vault is unreachable.
+
+    Returns:
+        PEM-encoded public key string.
+
+    Raises:
+        ValidationError: If Vault Transit cannot return the public key.
     """
     vault_enabled = bool(getattr(settings, "VAULT_ENABLED", False))
     cache_key = (vault_enabled, getattr(settings, "VAULT_RECEIPTS_KEY", "kura-receipts"))
     now = time.monotonic()
 
-    # Serve the cached PEM while it is fresh so the public endpoint does not call Vault on every hit.
+    # Return the cached PEM while within the 1-hour TTL to avoid hitting Vault on every request.
     with _PUBLIC_KEY_CACHE_LOCK:
         if _PUBLIC_KEY_CACHE["key"] == cache_key and _PUBLIC_KEY_CACHE["expires_at"] > now and _PUBLIC_KEY_CACHE["pem"]:
             return _PUBLIC_KEY_CACHE["pem"]
@@ -253,7 +369,7 @@ def public_key_pem():
                 mount_point=settings.VAULT_TRANSIT_MOUNT,
             )
             data = response.get("data", {})
-            # Verification keys rotate, so publish the newest version's public key.
+            # Select the latest rotated key version from the Vault Transit key metadata.
             latest_version = str(data.get("latest_version", "1"))
             keys = data.get("keys", {})
             key_info = keys.get(latest_version) or {}

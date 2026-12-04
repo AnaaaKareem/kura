@@ -1,20 +1,9 @@
-"""
-Sends the emails waiting in the outbox (OutgoingEmail).
+"""Management command to resolve deferred password resets and send queued emails.
 
-Run it every minute (host crontab):
-    * * * * *  cd /path/to/kura && docker compose exec -T web python manage.py send_queued_emails
-
-For each run:
-  1. Emails that waited too long are given up on: password-reset emails after
-     30 minutes (their link has expired), everything else after 3 days.
-  2. Each pending email is sent through Gmail SMTP. A failed email is
-     retried with growing gaps: after N failures it waits until 2**N minutes
-     after it was queued (2, 4, 8 ... minutes), up to 12 attempts in total.
-     So a Gmail outage of a few hours does not lose the queue.
-  3. The body is wiped as soon as an email is sent or given up on, because it
-     may contain a password-reset link.
-Running two copies at once is safe: each email is locked while it is sent
-(select_for_update with skip_locked), so it is never sent twice.
+Processes OutgoingEmail rows in PostgreSQL: resolves PENDING_LOOKUP password
+reset requests outside the HTTP path, expires stale messages, delivers PENDING
+messages over SMTP with exponential backoff using select_for_update(skip_locked=True),
+and wipes message bodies after delivery or final failure.
 """
 
 import logging
@@ -38,15 +27,26 @@ MAX_ATTEMPTS = 12
 
 
 class Command(BaseCommand):
+    """Send pending OutgoingEmail rows over SMTP and resolve deferred reset lookups.
+
+    Interacts with OutgoingEmail, PasswordResetToken, User, Django's email
+    backend, and kura.security logging.
+    """
+
     help = "Sends pending emails from the outbox through Gmail SMTP."
 
     def _resolve_password_reset_lookups(self, now):
-        """Resolve deferred password-reset lookups outside the HTTP request path (G13).
+        """Resolve deferred PENDING_LOOKUP password-reset rows outside HTTP requests.
 
-        Who can use it: send_queued_emails cron worker running under service_rls_context().
-        Security: Moves User lookups, 2-per-5-minute rate limits, and token creation out of
-        password_reset_request_view so response timing does not disclose valid accounts; deletes
-        unknown or throttled lookups instead of marking FAILED to avoid false EmailFailures alerts.
+        Who can use it:
+            send_queued_emails cron worker running under service_rls_context().
+        Security:
+            Moves User lookups, 2-per-5-minute rate limits, and token creation
+            out of password_reset_request_view so HTTP response timing does not
+            reveal valid accounts.
+
+        Args:
+            now: Current timezone-aware UTC datetime.
         """
         lookup_ids = list(
             OutgoingEmail.objects.filter(status=OutgoingEmailStatus.PENDING_LOOKUP)
@@ -96,6 +96,12 @@ class Command(BaseCommand):
                 row.save(update_fields=["event_key", "to_email", "subject", "body", "status"])
 
     def handle(self, *args, **options):
+        """Expire stale messages and send up to 200 pending OutgoingEmail rows.
+
+        Args:
+            *args: Unused positional CLI arguments.
+            **options: Parsed CLI options.
+        """
         now = timezone.now()
         with service_rls_context():
             self._resolve_password_reset_lookups(now)

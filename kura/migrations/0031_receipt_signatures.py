@@ -1,3 +1,7 @@
+"""Django migration 0031: receipt signatures.
+
+Applies PostgreSQL migration operations (AddField, RunSQL) for the kura app.
+"""
 from django.db import migrations, models
 
 
@@ -35,6 +39,10 @@ $$ LANGUAGE plpgsql;
 
 class Migration(migrations.Migration):
 
+    """Apply migration operations for 0031_receipt_signatures.py.
+
+    Executes AddField, RunSQL against PostgreSQL.
+    """
     dependencies = [
         ("kura", "0030_fix_attempt_files_lock_trigger"),
     ]

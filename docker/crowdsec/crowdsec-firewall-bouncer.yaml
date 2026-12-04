@@ -1,6 +1,4 @@
-# CrowdSec nftables Firewall Bouncer Configuration
-# Connects to CrowdSec Local API (LAPI) and synchronizes banned IPs directly into the Linux kernel nftables set 'crowdsec_blacklists'.
-
+# Run the host bouncer in nftables mode, polling CrowdSec LAPI every 10 seconds and logging to stdout.
 mode: nftables
 update_frequency: 10s
 log_mode: stdout

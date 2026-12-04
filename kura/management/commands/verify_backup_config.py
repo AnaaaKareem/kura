@@ -1,3 +1,10 @@
+"""Management command to verify PostgreSQL pgBackRest encryption and WAL settings.
+
+Checks the backup encryption key file length and Shannon entropy, validates
+docker/postgres/pgbackrest.conf and wrapper/entrypoint scripts, checks
+archive_mode and archive_command in postgresql.conf, and confirms backup.sh and
+restore.sh exist.
+"""
 import math
 from pathlib import Path
 
@@ -6,8 +13,19 @@ from django.core.management.base import BaseCommand, CommandError
 
 
 def calculate_shannon_entropy(data: str) -> float:
-    """Calculate the Shannon entropy of a string in bits per character.
-    High entropy (> 3.5 bits/char for alphanumeric) indicates cryptographic randomness.
+    """Calculate the Shannon entropy of data in bits per character.
+
+    Who can use it:
+        Called by verify_backup_config.Command.handle() to validate backup key
+        randomness.
+    Security:
+        Detects weak or low-entropy backup encryption keys (< 3.5 bits/char).
+
+    Args:
+        data: Secret key string to measure.
+
+    Returns:
+        Shannon entropy in bits per character (0.0 for empty input).
     """
     if not data:
         return 0.0
@@ -23,10 +41,24 @@ def calculate_shannon_entropy(data: str) -> float:
 
 
 class Command(BaseCommand):
+    """Validate PostgreSQL pgBackRest encryption, WAL archiving, and DR scripts.
+
+    Reads secrets/backup_encryption_key.txt (or /run/secrets/) and config files
+    under docker/postgres/ without printing any secret contents.
+    """
+
     help = "Validates PostgreSQL backup configuration, AES-256 encryption key entropy, and PITR settings."
 
     def handle(self, *args, **options):
-        """Check that backup keys, PostgreSQL backup settings, and scripts are present."""
+        """Run all backup key, pgBackRest, WAL archiving, and script presence checks.
+
+        Args:
+            *args: Unused positional CLI arguments.
+            **options: Parsed CLI options.
+
+        Raises:
+            CommandError: If any backup security or configuration check fails.
+        """
         self.stdout.write("[+] Inspecting Kura LMS Backup & Disaster Recovery Configuration...")
         base_dir = Path(settings.BASE_DIR)
 

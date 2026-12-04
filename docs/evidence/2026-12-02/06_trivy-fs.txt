@@ -1,0 +1,17 @@
+# trivy-fs | 2026-12-02T14:15:54Z | commit e5cc0db
+2026-12-02T16:15:54+02:00	INFO	[vuln] Vulnerability scanning is enabled
+2026-12-02T16:15:54+02:00	WARN	[pip] Unable to find python `site-packages` directory. License detection is skipped.	err="site-packages directory not found"
+2026-12-02T16:15:54+02:00	INFO	Number of language-specific files	num=1
+2026-12-02T16:15:54+02:00	INFO	[pip] Detecting vulnerabilities...
+
+Report Summary
+
+┌──────────────────┬──────┬─────────────────┐
+│      Target      │ Type │ Vulnerabilities │
+├──────────────────┼──────┼─────────────────┤
+│ requirements.txt │ pip  │        0        │
+└──────────────────┴──────┴─────────────────┘
+Legend:
+- '-': Not scanned
+- '0': Clean (no security findings detected)
+

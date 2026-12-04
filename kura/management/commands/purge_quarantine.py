@@ -1,9 +1,7 @@
-"""
-Deletes quarantined uploads (files ClamAV rejected) older than 7 days.
+"""Management command to purge aged ClamAV-quarantined uploads from PostgreSQL.
 
-The security log entry written when each file was rejected stays: only the
-stored bytes and the quarantine record are removed. Run it once a day, e.g.:
-    docker compose exec web python manage.py purge_quarantine
+Deletes QuarantinedFile rows older than --days (default 7) while leaving the
+original kura.security rejection log entries intact.
 """
 
 from django.core.management.base import BaseCommand
@@ -13,9 +11,20 @@ from kura.models import QuarantinedFile
 
 
 class Command(BaseCommand):
+    """Delete QuarantinedFile rows older than the configured day threshold.
+
+    Operates on the quarantined_files table in PostgreSQL and prints only the
+    deleted row count.
+    """
+
     help = "Deletes quarantined uploads older than --days (default 7)."
 
     def add_arguments(self, parser):
+        """Register the --days CLI argument.
+
+        Args:
+            parser: Django CommandParser instance.
+        """
         parser.add_argument(
             "--days",
             type=int,
@@ -24,11 +33,17 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args, **options):
-        # Anything created before this moment is old enough to delete.
+        """Delete QuarantinedFile rows created before the cutoff timestamp.
+
+        Args:
+            *args: Unused positional CLI arguments.
+            **options: Parsed CLI options containing days.
+        """
+        # Compute the UTC cutoff timestamp from --days.
         cutoff = timezone.now() - timezone.timedelta(days=options["days"])
 
-        # Delete the old records (and their bytes) in one query.
+        # Remove expired quarantine rows and their binary payloads in one SQL DELETE.
         deleted_count, _ = QuarantinedFile.objects.filter(created_at__lt=cutoff).delete()
 
-        # Print only a count, never file names or contents.
+        # Report only the aggregate count to stdout, never filenames or payloads.
         self.stdout.write(self.style.SUCCESS(f"Deleted {deleted_count} quarantined upload(s)."))

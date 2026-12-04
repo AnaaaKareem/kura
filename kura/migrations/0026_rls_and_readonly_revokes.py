@@ -1,3 +1,7 @@
+"""Django migration 0026: rls and readonly revokes.
+
+Applies PostgreSQL migration operations (RunSQL) for the kura app.
+"""
 from django.db import migrations
 
 
@@ -633,6 +637,10 @@ $$;
 
 
 class Migration(migrations.Migration):
+    """Apply migration operations for 0026_rls_and_readonly_revokes.py.
+
+    Executes RunSQL against PostgreSQL.
+    """
     dependencies = [
         ("kura", "0025_submission_hash_immutability_trigger"),
     ]
